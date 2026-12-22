@@ -4,8 +4,6 @@ using System.Collections.ObjectModel;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using Avalonia;
-using Avalonia.Input.Platform;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using LehmiaeJonossa.Models;
@@ -13,12 +11,20 @@ using LehmiaeJonossa.Services;
 
 namespace LehmiaeJonossa.ViewModels;
 
-public partial class MessageInspectorViewModel : ViewModelBase
+public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
 {
-    public const int MaxPeekCallsPerPage = 5;
+    public const int DefaultBatchSize = 50;
+    public const int MultiBatchSize = 100;
+    public const int DefaultMaxLoadedMessages = 500;
+    public const int MaxCallsPerSingleBatch = 5;
 
     private readonly IServiceBusMonitorService _monitorService;
-    private readonly List<long?> _pageStartSequenceNumbers = new() { null };
+    private readonly HashSet<long> _loadedSequenceNumbers = new();
+
+    private IDeadLetterPeekSession? _peekSession;
+    private CancellationTokenSource? _activeLoadCts;
+    private long? _nextSequenceNumber;
+    private bool _wasUserCancelled;
 
     [ObservableProperty]
     private string _entityName = string.Empty;
@@ -33,13 +39,20 @@ public partial class MessageInspectorViewModel : ViewModelBase
     private string? _subscriptionName;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(LoadedSummaryDisplay))]
     private long _deadLetterCount;
 
     [ObservableProperty]
     private bool _isOpen = false;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanLoadMore))]
+    [NotifyPropertyChangedFor(nameof(CanCancelLoad))]
+    [NotifyPropertyChangedFor(nameof(LoadedSummaryDisplay))]
     private bool _isLoading = false;
+
+    [ObservableProperty]
+    private string _loadingProgressText = string.Empty;
 
     [ObservableProperty]
     private string? _errorMessage;
@@ -51,22 +64,61 @@ public partial class MessageInspectorViewModel : ViewModelBase
     private string _copyStatusText = "Copy Body";
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasPreviousPage))]
-    [NotifyPropertyChangedFor(nameof(PageInfoDisplay))]
-    private int _currentPage = 1;
+    private int _batchSize = DefaultBatchSize;
 
     [ObservableProperty]
-    private int _pageSize = 20;
+    [NotifyPropertyChangedFor(nameof(CanLoadMore))]
+    [NotifyPropertyChangedFor(nameof(LoadedSummaryDisplay))]
+    private int _maxLoadedMessages = DefaultMaxLoadedMessages;
 
     [ObservableProperty]
-    private bool _hasNextPage = false;
+    [NotifyPropertyChangedFor(nameof(CanLoadMore))]
+    private bool _hasMoreMessages = false;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanLoadMore))]
+    [NotifyPropertyChangedFor(nameof(LoadedSummaryDisplay))]
+    private bool _isEndReached = false;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanLoadMore))]
+    [NotifyPropertyChangedFor(nameof(LoadedSummaryDisplay))]
+    private bool _isCapReached = false;
 
     [ObservableProperty]
     private bool _showKeyboardHints = true;
 
-    public bool HasPreviousPage => CurrentPage > 1;
+    public bool CanLoadMore =>
+        !IsLoading &&
+        HasMoreMessages &&
+        !IsEndReached &&
+        !IsCapReached &&
+        !string.IsNullOrEmpty(EntityName);
 
-    public string PageInfoDisplay => $"Page {CurrentPage} • {Messages.Count} message{(Messages.Count == 1 ? "" : "s")} displayed";
+    public bool CanCancelLoad => IsLoading;
+
+    public string LoadedSummaryDisplay
+    {
+        get
+        {
+            if (IsCapReached)
+            {
+                return $"Loaded {Messages.Count:N0} (limit {MaxLoadedMessages:N0} reached)";
+            }
+
+            if (IsEndReached)
+            {
+                return $"Loaded {Messages.Count:N0} (end of queue)";
+            }
+
+            if (DeadLetterCount > 0)
+            {
+                return $"Loaded {Messages.Count:N0} of ~{DeadLetterCount:N0}";
+            }
+
+            return $"Loaded {Messages.Count:N0} message{(Messages.Count == 1 ? "" : "s")}";
+        }
+    }
 
     public ObservableCollection<DeadLetterMessageDetail> Messages { get; } = new();
 
@@ -80,6 +132,9 @@ public partial class MessageInspectorViewModel : ViewModelBase
 
     public async Task OpenForEntityAsync(ServiceBusEntityMetric entity)
     {
+        CancelLoad();
+        await DisposeSessionAsync();
+
         EntityName = !string.IsNullOrWhiteSpace(entity.TopicName)
             ? entity.TopicName
             : (entity.Kind == Models.EntityKind.TopicSubscription && entity.Name.Contains('/')
@@ -95,186 +150,218 @@ public partial class MessageInspectorViewModel : ViewModelBase
         ErrorMessage = null;
         CopyStatusText = "Copy Body";
 
-        CurrentPage = 1;
-        _pageStartSequenceNumbers.Clear();
-        _pageStartSequenceNumbers.Add(null); // Page 1 starts from the beginning
+        ResetAccumulatedState();
+        _peekSession = _monitorService.CreateDeadLetterPeekSession(EntityName, SubscriptionName);
 
-        await LoadMessagesForCurrentPageAsync();
+        await LoadBatchInternalAsync(BatchSize, isInitialLoad: true);
     }
 
     [RelayCommand]
     public async Task RefreshAsync()
     {
         if (IsLoading || string.IsNullOrEmpty(EntityName)) return;
-        CurrentPage = 1;
-        _pageStartSequenceNumbers.Clear();
-        _pageStartSequenceNumbers.Add(null);
-        await LoadMessagesForCurrentPageAsync();
+
+        await DisposeSessionAsync();
+        ResetAccumulatedState();
+        _peekSession = _monitorService.CreateDeadLetterPeekSession(EntityName, SubscriptionName);
+
+        await LoadBatchInternalAsync(BatchSize, isInitialLoad: true);
     }
 
     [RelayCommand]
-    public async Task NextPageAsync()
+    public async Task LoadNextBatchAsync()
     {
-        if (IsLoading || !HasNextPage || Messages.Count == 0) return;
+        await LoadMoreAsync(BatchSize);
+    }
 
-        var lastMessage = Messages.Last();
-        long nextSequence = lastMessage.SequenceNumber + 1;
+    [RelayCommand]
+    public async Task LoadHundredAsync()
+    {
+        await LoadMoreAsync(MultiBatchSize);
+    }
+
+    public async Task LoadMoreAsync(int count)
+    {
+        if (!CanLoadMore || count <= 0) return;
+        await LoadBatchInternalAsync(count, isInitialLoad: false);
+    }
+
+    [RelayCommand]
+    public void CancelLoad()
+    {
+        var cts = _activeLoadCts;
+        if (cts != null && !cts.IsCancellationRequested)
+        {
+            _wasUserCancelled = true;
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already finished and disposed
+            }
+        }
+    }
+
+    private void ResetAccumulatedState()
+    {
+        Messages.Clear();
+        _loadedSequenceNumbers.Clear();
+        _nextSequenceNumber = null;
+        SelectedMessage = null;
+        ErrorMessage = null;
+        IsEndReached = false;
+        IsCapReached = false;
+        HasMoreMessages = true;
+        NotifyLoadStateChanged();
+    }
+
+    private async Task LoadBatchInternalAsync(int requestedCount, bool isInitialLoad)
+    {
+        if (IsLoading || string.IsNullOrEmpty(EntityName)) return;
+
+        int capacityLeft = MaxLoadedMessages - Messages.Count;
+        if (capacityLeft <= 0)
+        {
+            IsCapReached = true;
+            HasMoreMessages = false;
+            NotifyLoadStateChanged();
+            return;
+        }
+
+        if (IsEndReached) return;
+
+        int targetToAdd = Math.Min(Math.Max(1, requestedCount), capacityLeft);
+        int effectiveCallLimit = Math.Clamp(BatchSize, 1, AzureServiceBusMonitorService.MaxMessagesPerPeekCall);
+
+        // Strictly bounded call budget: allows multi-batch actions (e.g., +100 as 2x50)
+        // and short AMQP frame retries while guaranteeing we never loop unboundedly.
+        int minExpectedCalls = (int)Math.Ceiling(targetToAdd / (double)effectiveCallLimit);
+        int maxCalls = Math.Max(MaxCallsPerSingleBatch, minExpectedCalls + 3);
+
+        _peekSession ??= _monitorService.CreateDeadLetterPeekSession(EntityName, SubscriptionName);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        _activeLoadCts = cts;
+        _wasUserCancelled = false;
 
         IsLoading = true;
         ErrorMessage = null;
+        LoadingProgressText = targetToAdd > effectiveCallLimit
+            ? $"Loading 0 / {targetToAdd}..."
+            : $"Loading up to {targetToAdd}...";
+        NotifyLoadStateChanged();
+
+        int addedTotal = 0;
+        bool reachedEnd = false;
 
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            var (results, reachedEnd) = await PeekPageAsync(nextSequence, cts.Token);
-
-            if (results.Count == 0)
+            for (int call = 0; call < maxCalls && addedTotal < targetToAdd; call++)
             {
-                // Reached the exact end of the DLQ (e.g., previous page ended on an exact boundary).
-                // Stay on the current page rather than displaying an empty page.
-                HasNextPage = false;
-                return;
+                cts.Token.ThrowIfCancellationRequested();
+
+                int remaining = targetToAdd - addedTotal;
+                int callMax = Math.Min(remaining, effectiveCallLimit);
+
+                var batch = await _peekSession.PeekNextAsync(
+                    fromSequenceNumber: _nextSequenceNumber,
+                    maxMessages: callMax,
+                    ct: cts.Token);
+
+                if (batch.Count == 0)
+                {
+                    reachedEnd = true;
+                    break;
+                }
+
+                long highestSeq = long.MinValue;
+                int addedInBatch = 0;
+
+                foreach (var msg in batch)
+                {
+                    if (addedTotal >= targetToAdd) break;
+
+                    if (_loadedSequenceNumbers.Add(msg.SequenceNumber))
+                    {
+                        Messages.Add(msg);
+                        addedInBatch++;
+                        addedTotal++;
+                        if (msg.SequenceNumber > highestSeq)
+                        {
+                            highestSeq = msg.SequenceNumber;
+                        }
+                    }
+                }
+
+                if (targetToAdd > effectiveCallLimit)
+                {
+                    LoadingProgressText = $"Loading {addedTotal} / {targetToAdd}...";
+                }
+
+                if (addedInBatch == 0 || (_nextSequenceNumber.HasValue && highestSeq < _nextSequenceNumber.Value))
+                {
+                    break;
+                }
+
+                _nextSequenceNumber = highestSeq + 1;
             }
 
-            if (_pageStartSequenceNumbers.Count <= CurrentPage)
+            if (isInitialLoad || SelectedMessage == null)
             {
-                _pageStartSequenceNumbers.Add(nextSequence);
+                SelectedMessage = Messages.FirstOrDefault();
+            }
+
+            if (reachedEnd)
+            {
+                IsEndReached = true;
+                HasMoreMessages = false;
+            }
+            else if (Messages.Count >= MaxLoadedMessages)
+            {
+                IsCapReached = true;
+                HasMoreMessages = false;
             }
             else
             {
-                _pageStartSequenceNumbers[CurrentPage] = nextSequence;
+                HasMoreMessages = Messages.Count > 0;
             }
-
-            CurrentPage++;
-            ApplyPageResults(results, reachedEnd);
         }
         catch (OperationCanceledException)
         {
-            ErrorMessage = "Operation timed out while peeking messages. Please verify broker connectivity.";
-            HasNextPage = false;
+            // Keep everything already loaded on cancel or timeout.
+            if (_wasUserCancelled)
+            {
+                HasMoreMessages = !IsEndReached && Messages.Count < MaxLoadedMessages;
+            }
+            else
+            {
+                ErrorMessage = "Operation timed out while peeking messages. Please verify broker connectivity.";
+            }
         }
         catch (Exception ex)
         {
             ErrorMessage = $"Failed to peek messages: {ex.Message}";
-            HasNextPage = false;
         }
         finally
         {
+            if (ReferenceEquals(_activeLoadCts, cts))
+            {
+                _activeLoadCts = null;
+            }
+            _wasUserCancelled = false;
             IsLoading = false;
+            LoadingProgressText = string.Empty;
+            NotifyLoadStateChanged();
         }
     }
 
-    [RelayCommand]
-    public async Task PreviousPageAsync()
+    private void NotifyLoadStateChanged()
     {
-        if (IsLoading || !HasPreviousPage) return;
-
-        CurrentPage--;
-        await LoadMessagesForCurrentPageAsync();
-    }
-
-    private async Task LoadMessagesForCurrentPageAsync()
-    {
-        IsLoading = true;
-        ErrorMessage = null;
-        Messages.Clear();
-        SelectedMessage = null;
-
-        try
-        {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            long? fromSeq = (_pageStartSequenceNumbers.Count >= CurrentPage)
-                ? _pageStartSequenceNumbers[CurrentPage - 1]
-                : null;
-
-            var (results, reachedEnd) = await PeekPageAsync(fromSeq, cts.Token);
-            ApplyPageResults(results, reachedEnd);
-        }
-        catch (OperationCanceledException)
-        {
-            ErrorMessage = "Operation timed out while peeking messages. Please verify broker connectivity.";
-            HasNextPage = false;
-        }
-        catch (Exception ex)
-        {
-            ErrorMessage = $"Failed to peek messages: {ex.Message}";
-            HasNextPage = false;
-        }
-        finally
-        {
-            IsLoading = false;
-        }
-    }
-
-    private async Task<(List<DeadLetterMessageDetail> Messages, bool ReachedEnd)> PeekPageAsync(
-        long? startSequenceNumber,
-        CancellationToken ct)
-    {
-        var collected = new List<DeadLetterMessageDetail>();
-        var seenSequenceNumbers = new HashSet<long>();
-        long? nextSequence = startSequenceNumber;
-        bool reachedEnd = false;
-
-        // Azure Service Bus PeekMessagesAsync can return fewer than maxMessages even when
-        // more messages exist (e.g., AMQP frame size limits or partitioned brokers).
-        // Issue a strictly bounded number of follow-up peeks to fill the page or detect
-        // the true end of the DLQ (an empty response).
-        for (int call = 0; call < MaxPeekCallsPerPage && collected.Count < PageSize; call++)
-        {
-            int remaining = PageSize - collected.Count;
-            var batch = await _monitorService.PeekDeadLetterMessagesAsync(
-                EntityName,
-                SubscriptionName,
-                fromSequenceNumber: nextSequence,
-                maxMessages: remaining,
-                ct: ct);
-
-            if (batch.Count == 0)
-            {
-                reachedEnd = true;
-                break;
-            }
-
-            long highestSeq = long.MinValue;
-            int addedInBatch = 0;
-
-            foreach (var msg in batch)
-            {
-                if (collected.Count >= PageSize) break;
-
-                if (seenSequenceNumbers.Add(msg.SequenceNumber))
-                {
-                    collected.Add(msg);
-                    addedInBatch++;
-                    if (msg.SequenceNumber > highestSeq)
-                    {
-                        highestSeq = msg.SequenceNumber;
-                    }
-                }
-            }
-
-            if (addedInBatch == 0 || (nextSequence.HasValue && highestSeq < nextSequence.Value))
-            {
-                break;
-            }
-
-            nextSequence = highestSeq + 1;
-        }
-
-        return (collected, reachedEnd);
-    }
-
-    private void ApplyPageResults(IReadOnlyList<DeadLetterMessageDetail> results, bool reachedEnd)
-    {
-        Messages.Clear();
-        foreach (var msg in results)
-        {
-            Messages.Add(msg);
-        }
-
-        SelectedMessage = Messages.FirstOrDefault();
-        HasNextPage = results.Count > 0 && !reachedEnd;
-        OnPropertyChanged(nameof(PageInfoDisplay));
+        OnPropertyChanged(nameof(LoadedSummaryDisplay));
+        OnPropertyChanged(nameof(CanLoadMore));
+        OnPropertyChanged(nameof(CanCancelLoad));
     }
 
     [RelayCommand]
@@ -286,14 +373,38 @@ public partial class MessageInspectorViewModel : ViewModelBase
         var index = Messages.IndexOf(targetMessage);
         if (index < 0) index = 0;
 
-        OpenMessageDetailRequested?.Invoke(targetMessage, Messages.ToList(), index);
+        OpenMessageDetailRequested?.Invoke(targetMessage, Messages, index);
     }
 
     [RelayCommand]
     public void Close()
     {
+        CancelLoad();
+        _ = DisposeSessionAsync();
         IsOpen = false;
         CloseRequested?.Invoke();
+    }
+
+    public async ValueTask DisposeSessionAsync()
+    {
+        var session = Interlocked.Exchange(ref _peekSession, null);
+        if (session != null)
+        {
+            try
+            {
+                await session.DisposeAsync();
+            }
+            catch
+            {
+                // Ignore disposal errors during cleanup
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        CancelLoad();
+        await DisposeSessionAsync();
     }
 
     [RelayCommand]

@@ -13,6 +13,8 @@ namespace LehmiaeJonossa.Services;
 
 public class AzureServiceBusMonitorService : IServiceBusMonitorService, IAsyncDisposable
 {
+    public const int MaxMessagesPerPeekCall = 50;
+
     private ServiceBusAdministrationClient? _adminClient;
     private ServiceBusClient? _busClient;
     private TokenCredential? _credential;
@@ -216,6 +218,38 @@ public class AzureServiceBusMonitorService : IServiceBusMonitorService, IAsyncDi
         int maxMessages = 20, 
         CancellationToken ct = default)
     {
+        await using var session = CreateDeadLetterPeekSession(entityName, subscriptionName);
+        return await session.PeekNextAsync(fromSequenceNumber, maxMessages, ct);
+    }
+
+    public IDeadLetterPeekSession CreateDeadLetterPeekSession(
+        string entityName,
+        string? subscriptionName = null)
+    {
+        var (resolvedEntityName, resolvedSubscriptionName) = ResolveEntityAndSubscription(entityName, subscriptionName);
+
+        if (IsDemoMode || _busClient == null)
+        {
+            return new DemoDeadLetterPeekSession(resolvedEntityName, resolvedSubscriptionName);
+        }
+
+        var receiverOptions = new ServiceBusReceiverOptions
+        {
+            SubQueue = SubQueue.DeadLetter,
+            ReceiveMode = ServiceBusReceiveMode.PeekLock
+        };
+
+        var receiver = string.IsNullOrWhiteSpace(resolvedSubscriptionName)
+            ? _busClient.CreateReceiver(resolvedEntityName, receiverOptions)
+            : _busClient.CreateReceiver(resolvedEntityName, resolvedSubscriptionName, receiverOptions);
+
+        return new AzureDeadLetterPeekSession(receiver);
+    }
+
+    private static (string EntityName, string? SubscriptionName) ResolveEntityAndSubscription(
+        string entityName,
+        string? subscriptionName)
+    {
         var resolvedEntityName = entityName;
         var resolvedSubscriptionName = subscriptionName;
 
@@ -230,45 +264,68 @@ public class AzureServiceBusMonitorService : IServiceBusMonitorService, IAsyncDi
             }
         }
 
-        if (IsDemoMode || _busClient == null)
+        return (resolvedEntityName, resolvedSubscriptionName);
+    }
+
+    private static DeadLetterMessageDetail MapDeadLetterMessage(ServiceBusReceivedMessage m) => new()
+    {
+        MessageId = m.MessageId ?? Guid.NewGuid().ToString(),
+        SequenceNumber = m.SequenceNumber,
+        EnqueuedTime = m.EnqueuedTime,
+        DeliveryCount = m.DeliveryCount,
+        DeadLetterReason = m.DeadLetterReason ?? "UnknownReason",
+        DeadLetterErrorDescription = m.DeadLetterErrorDescription ?? "No additional error description provided.",
+        ContentType = m.ContentType,
+        CorrelationId = m.CorrelationId,
+        Subject = m.Subject,
+        ApplicationProperties = m.ApplicationProperties,
+        BodyRaw = m.Body.ToString()
+    };
+
+    private sealed class AzureDeadLetterPeekSession : IDeadLetterPeekSession
+    {
+        private readonly ServiceBusReceiver _receiver;
+
+        public AzureDeadLetterPeekSession(ServiceBusReceiver receiver)
         {
-            return GetDemoDeadLetterMessages(resolvedEntityName, resolvedSubscriptionName, fromSequenceNumber, maxMessages);
+            _receiver = receiver;
         }
 
-        ServiceBusReceiver receiver;
-        var receiverOptions = new ServiceBusReceiverOptions
+        public async Task<IReadOnlyList<DeadLetterMessageDetail>> PeekNextAsync(
+            long? fromSequenceNumber = null,
+            int maxMessages = MaxMessagesPerPeekCall,
+            CancellationToken ct = default)
         {
-            SubQueue = SubQueue.DeadLetter,
-            ReceiveMode = ServiceBusReceiveMode.PeekLock
-        };
-
-        if (string.IsNullOrWhiteSpace(resolvedSubscriptionName))
-        {
-            receiver = _busClient.CreateReceiver(resolvedEntityName, receiverOptions);
-        }
-        else
-        {
-            receiver = _busClient.CreateReceiver(resolvedEntityName, resolvedSubscriptionName, receiverOptions);
+            var clampedMax = Math.Clamp(maxMessages, 1, MaxMessagesPerPeekCall);
+            var received = await _receiver.PeekMessagesAsync(clampedMax, fromSequenceNumber: fromSequenceNumber, cancellationToken: ct);
+            return received.Select(MapDeadLetterMessage).ToList();
         }
 
-        await using (receiver)
+        public ValueTask DisposeAsync() => _receiver.DisposeAsync();
+    }
+
+    private sealed class DemoDeadLetterPeekSession : IDeadLetterPeekSession
+    {
+        private readonly string _entityName;
+        private readonly string? _subscriptionName;
+
+        public DemoDeadLetterPeekSession(string entityName, string? subscriptionName)
         {
-            var received = await receiver.PeekMessagesAsync(maxMessages, fromSequenceNumber: fromSequenceNumber, cancellationToken: ct);
-            return received.Select(m => new DeadLetterMessageDetail
-            {
-                MessageId = m.MessageId ?? Guid.NewGuid().ToString(),
-                SequenceNumber = m.SequenceNumber,
-                EnqueuedTime = m.EnqueuedTime,
-                DeliveryCount = m.DeliveryCount,
-                DeadLetterReason = m.DeadLetterReason ?? "UnknownReason",
-                DeadLetterErrorDescription = m.DeadLetterErrorDescription ?? "No additional error description provided.",
-                ContentType = m.ContentType,
-                CorrelationId = m.CorrelationId,
-                Subject = m.Subject,
-                ApplicationProperties = m.ApplicationProperties,
-                BodyRaw = m.Body.ToString()
-            }).ToList();
+            _entityName = entityName;
+            _subscriptionName = subscriptionName;
         }
+
+        public Task<IReadOnlyList<DeadLetterMessageDetail>> PeekNextAsync(
+            long? fromSequenceNumber = null,
+            int maxMessages = MaxMessagesPerPeekCall,
+            CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            var clampedMax = Math.Clamp(maxMessages, 1, MaxMessagesPerPeekCall);
+            return Task.FromResult(GetDemoDeadLetterMessages(_entityName, _subscriptionName, fromSequenceNumber, clampedMax));
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private static string NormalizeEndpoint(string input)
@@ -295,10 +352,10 @@ public class AzureServiceBusMonitorService : IServiceBusMonitorService, IAsyncDi
                 Name = "orders-processing",
                 Kind = EntityKind.Queue,
                 ActiveMessageCount = 28,
-                DeadLetterMessageCount = 28,
+                DeadLetterMessageCount = 150,
                 ScheduledMessageCount = 0,
-                TotalMessageCount = 56,
-                SizeInBytes = 248000,
+                TotalMessageCount = 178,
+                SizeInBytes = 842000,
                 UpdatedAt = now.AddMinutes(-2),
                 AccessedAt = now.AddMinutes(-1)
             },
@@ -386,8 +443,16 @@ public class AzureServiceBusMonitorService : IServiceBusMonitorService, IAsyncDi
 
         var allMessages = new List<DeadLetterMessageDetail>();
 
-        // Generate 28 messages to match orders-processing metric count
-        for (int i = 0; i < 28; i++)
+        // Match demo entity dead-letter counts so 100+ bounded loading can be exercised in Demo Mode
+        int totalDemoMessages = entityName switch
+        {
+            "orders-processing" => 150,
+            "payment-events" => 14,
+            "shipment-notifications" => 5,
+            _ => 28
+        };
+
+        for (int i = 0; i < totalDemoMessages; i++)
         {
             var seq = 500 + i;
             var reasonInfo = reasons[i % reasons.Length];
@@ -396,7 +461,7 @@ public class AzureServiceBusMonitorService : IServiceBusMonitorService, IAsyncDi
             {
                 MessageId = $"msg-ord-{94820000 + i}",
                 SequenceNumber = seq,
-                EnqueuedTime = now.AddMinutes(-30 + i),
+                EnqueuedTime = now.AddMinutes(-totalDemoMessages + i),
                 DeliveryCount = (i % 3 == 0) ? 10 : (i % 3 + 1),
                 DeadLetterReason = reasonInfo.Item1,
                 DeadLetterErrorDescription = $"{reasonInfo.Item2} Details: Entity={entityName}, Sub={subName ?? "(none)"}, Record #{i + 1}.",
