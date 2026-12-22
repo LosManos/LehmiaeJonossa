@@ -15,6 +15,7 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
 {
     public const int DefaultBatchSize = 50;
     public const int MultiBatchSize = 100;
+    public const int ScanBatchCap = 200;
     public const int DefaultMaxLoadedMessages = 500;
     public const int MaxCallsPerSingleBatch = 5;
 
@@ -99,8 +100,26 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasActiveReasonFilter))]
+    [NotifyPropertyChangedFor(nameof(HasAnyActiveFilter))]
     [NotifyPropertyChangedFor(nameof(LoadedSummaryDisplay))]
     private string? _selectedReasonFilter;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasActiveSearchQuery))]
+    [NotifyPropertyChangedFor(nameof(HasAnyActiveFilter))]
+    [NotifyPropertyChangedFor(nameof(CanScanForMatch))]
+    [NotifyPropertyChangedFor(nameof(LoadedSummaryDisplay))]
+    private string _searchQuery = string.Empty;
+
+    [ObservableProperty]
+    private string? _scanStatusMessage;
+
+    partial void OnSearchQueryChanged(string value)
+    {
+        ScanStatusMessage = null;
+        RebuildTriageViews();
+        NotifyLoadStateChanged();
+    }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsFlatView))]
@@ -113,6 +132,10 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
 
     public bool HasActiveReasonFilter => !string.IsNullOrEmpty(SelectedReasonFilter);
 
+    public bool HasActiveSearchQuery => !string.IsNullOrWhiteSpace(SearchQuery);
+
+    public bool HasAnyActiveFilter => HasActiveReasonFilter || HasActiveSearchQuery;
+
     public bool HasReasonSummaries => Messages.Count > 0;
 
     public bool CanLoadMore =>
@@ -122,6 +145,8 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
         !IsCapReached &&
         !string.IsNullOrEmpty(EntityName);
 
+    public bool CanScanForMatch => CanLoadMore && HasActiveSearchQuery;
+
     public bool CanCancelLoad => IsLoading;
 
     public string LoadedSummaryDisplay
@@ -129,7 +154,7 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
         get
         {
             string baseSummary;
-            if (HasActiveReasonFilter)
+            if (HasAnyActiveFilter)
             {
                 baseSummary = $"Showing {FilteredMessages.Count:N0} of {Messages.Count:N0} loaded";
             }
@@ -144,14 +169,14 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
 
             if (IsCapReached)
             {
-                return HasActiveReasonFilter
+                return HasAnyActiveFilter
                     ? $"{baseSummary} (limit {MaxLoadedMessages:N0} reached)"
                     : $"Loaded {Messages.Count:N0} (limit {MaxLoadedMessages:N0} reached)";
             }
 
             if (IsEndReached)
             {
-                return HasActiveReasonFilter
+                return HasAnyActiveFilter
                     ? $"{baseSummary} (end of queue)"
                     : $"Loaded {Messages.Count:N0} (end of queue)";
             }
@@ -192,6 +217,7 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
         IsOpen = true;
         ErrorMessage = null;
         CopyStatusText = "Copy Body";
+        SearchQuery = string.Empty;
 
         ResetAccumulatedState();
         _peekSession = _monitorService.CreateDeadLetterPeekSession(EntityName, SubscriptionName);
@@ -221,6 +247,178 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
     public async Task LoadHundredAsync()
     {
         await LoadMoreAsync(MultiBatchSize);
+    }
+
+    [RelayCommand]
+    public void ClearSearch()
+    {
+        SearchQuery = string.Empty;
+        ScanStatusMessage = null;
+    }
+
+    [RelayCommand]
+    public async Task ScanNextForMatchAsync()
+    {
+        if (!CanScanForMatch) return;
+
+        int capacityLeft = MaxLoadedMessages - Messages.Count;
+        if (capacityLeft <= 0)
+        {
+            IsCapReached = true;
+            HasMoreMessages = false;
+            NotifyLoadStateChanged();
+            return;
+        }
+
+        string trimmedQuery = SearchQuery.Trim();
+        int targetToScan = Math.Min(ScanBatchCap, capacityLeft);
+        int effectiveCallLimit = Math.Clamp(BatchSize, 1, AzureServiceBusMonitorService.MaxMessagesPerPeekCall);
+        int minExpectedCalls = (int)Math.Ceiling(targetToScan / (double)effectiveCallLimit);
+        int maxCalls = Math.Max(MaxCallsPerSingleBatch, minExpectedCalls + 3);
+
+        _peekSession ??= _monitorService.CreateDeadLetterPeekSession(EntityName, SubscriptionName);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        _activeLoadCts = cts;
+        _wasUserCancelled = false;
+
+        IsLoading = true;
+        ErrorMessage = null;
+        ScanStatusMessage = null;
+        LoadingProgressText = $"Scanning 0 / {targetToScan} for \"{trimmedQuery}\"...";
+        NotifyLoadStateChanged();
+
+        int scannedTotal = 0;
+        int matchesFound = 0;
+        DeadLetterMessageDetail? firstNewMatch = null;
+        bool reachedEnd = false;
+
+        try
+        {
+            for (int call = 0; call < maxCalls && scannedTotal < targetToScan; call++)
+            {
+                cts.Token.ThrowIfCancellationRequested();
+
+                int remaining = targetToScan - scannedTotal;
+                int callMax = Math.Min(remaining, effectiveCallLimit);
+
+                var batch = await _peekSession.PeekNextAsync(
+                    fromSequenceNumber: _nextSequenceNumber,
+                    maxMessages: callMax,
+                    ct: cts.Token);
+
+                if (batch.Count == 0)
+                {
+                    reachedEnd = true;
+                    break;
+                }
+
+                long highestSeq = long.MinValue;
+                int addedInBatch = 0;
+
+                foreach (var msg in batch)
+                {
+                    if (scannedTotal >= targetToScan) break;
+
+                    if (_loadedSequenceNumbers.Add(msg.SequenceNumber))
+                    {
+                        Messages.Add(msg);
+                        addedInBatch++;
+                        scannedTotal++;
+                        if (msg.SequenceNumber > highestSeq)
+                        {
+                            highestSeq = msg.SequenceNumber;
+                        }
+
+                        if (MatchesCurrentFilters(msg))
+                        {
+                            matchesFound++;
+                            firstNewMatch ??= msg;
+                        }
+                    }
+                }
+
+                LoadingProgressText = $"Scanning {scannedTotal} / {targetToScan} for \"{trimmedQuery}\"...";
+
+                if (addedInBatch == 0 || (_nextSequenceNumber.HasValue && highestSeq < _nextSequenceNumber.Value))
+                {
+                    break;
+                }
+
+                _nextSequenceNumber = highestSeq + 1;
+
+                // Stop immediately once a matching chunk is found so we avoid unnecessary broker calls.
+                if (matchesFound > 0)
+                {
+                    break;
+                }
+            }
+
+            if (reachedEnd)
+            {
+                IsEndReached = true;
+                HasMoreMessages = false;
+            }
+            else if (Messages.Count >= MaxLoadedMessages)
+            {
+                IsCapReached = true;
+                HasMoreMessages = false;
+            }
+            else
+            {
+                HasMoreMessages = Messages.Count > 0;
+            }
+
+            if (matchesFound > 0)
+            {
+                SelectedMessage = firstNewMatch;
+                ScanStatusMessage = $"Found {matchesFound:N0} match{(matchesFound == 1 ? "" : "es")} (scanned {scannedTotal:N0})";
+            }
+            else if (IsEndReached)
+            {
+                ScanStatusMessage = $"No match found — reached end of queue (scanned {scannedTotal:N0})";
+            }
+            else if (IsCapReached)
+            {
+                ScanStatusMessage = $"No match found — reached {MaxLoadedMessages:N0}-message limit (scanned {scannedTotal:N0})";
+            }
+            else
+            {
+                ScanStatusMessage = $"No match in next {scannedTotal:N0} messages — scan again to check more";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (_wasUserCancelled)
+            {
+                HasMoreMessages = !IsEndReached && Messages.Count < MaxLoadedMessages;
+                ScanStatusMessage = $"Scan cancelled after {scannedTotal:N0} message{(scannedTotal == 1 ? "" : "s")}";
+            }
+            else
+            {
+                ErrorMessage = "Operation timed out while scanning messages. Please verify broker connectivity.";
+            }
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = $"Failed to scan messages: {ex.Message}";
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeLoadCts, cts))
+            {
+                _activeLoadCts = null;
+            }
+            _wasUserCancelled = false;
+            IsLoading = false;
+            LoadingProgressText = string.Empty;
+            RebuildTriageViews();
+            if (firstNewMatch != null && FilteredMessages.Contains(firstNewMatch))
+            {
+                SelectedMessage = firstNewMatch;
+            }
+            NotifyLoadStateChanged();
+        }
     }
 
     public async Task LoadMoreAsync(int count)
@@ -259,6 +457,7 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
         SelectedMessage = null;
         SelectedReasonFilter = null;
         SelectedReasonGroup = null;
+        ScanStatusMessage = null;
         ErrorMessage = null;
         IsEndReached = false;
         IsCapReached = false;
@@ -411,8 +610,21 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
     {
         OnPropertyChanged(nameof(LoadedSummaryDisplay));
         OnPropertyChanged(nameof(CanLoadMore));
+        OnPropertyChanged(nameof(CanScanForMatch));
         OnPropertyChanged(nameof(CanCancelLoad));
         OnPropertyChanged(nameof(HasReasonSummaries));
+        OnPropertyChanged(nameof(HasAnyActiveFilter));
+    }
+
+    private bool MatchesCurrentFilters(DeadLetterMessageDetail msg)
+    {
+        if (SelectedReasonFilter != null &&
+            !string.Equals(msg.FormattedDeadLetterReason, SelectedReasonFilter, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return msg.MatchesSearch(SearchQuery);
     }
 
     [RelayCommand]
@@ -544,8 +756,7 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
         FilteredMessages.Clear();
         foreach (var msg in Messages)
         {
-            if (SelectedReasonFilter == null ||
-                string.Equals(msg.FormattedDeadLetterReason, SelectedReasonFilter, StringComparison.Ordinal))
+            if (MatchesCurrentFilters(msg))
             {
                 FilteredMessages.Add(msg);
             }
@@ -560,19 +771,18 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
             SelectedMessage = FilteredMessages.FirstOrDefault();
         }
 
-        // 4. Rebuild collapsible ReasonGroups (filtered by SelectedReasonFilter if active)
+        // 4. Rebuild collapsible ReasonGroups over the currently matching messages
         var previousGroupReason = SelectedReasonGroup?.Reason;
         ReasonGroups.Clear();
         int totalLoaded = Math.Max(1, Messages.Count);
 
-        foreach (var group in groupedAll)
-        {
-            if (SelectedReasonFilter != null &&
-                !string.Equals(group.Key, SelectedReasonFilter, StringComparison.Ordinal))
-            {
-                continue;
-            }
+        var groupedMatching = FilteredMessages
+            .GroupBy(m => m.FormattedDeadLetterReason, StringComparer.Ordinal)
+            .OrderByDescending(g => g.Count())
+            .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase);
 
+        foreach (var group in groupedMatching)
+        {
             var groupMessages = group.ToList();
             var reasonGroup = new DeadLetterReasonGroup
             {

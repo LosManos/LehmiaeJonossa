@@ -84,7 +84,8 @@ public partial class DeadLetterInspectorWindow : Window
     {
         if (e.PropertyName == nameof(MessageInspectorViewModel.SelectedMessage) ||
             e.PropertyName == nameof(MessageInspectorViewModel.IsLoading) ||
-            e.PropertyName == nameof(MessageInspectorViewModel.SelectedReasonFilter))
+            e.PropertyName == nameof(MessageInspectorViewModel.SelectedReasonFilter) ||
+            e.PropertyName == nameof(MessageInspectorViewModel.SearchQuery))
         {
             SyncSelection();
         }
@@ -143,12 +144,23 @@ public partial class DeadLetterInspectorWindow : Window
             }
         }
 
-        // 2. Escape: Cancel active load if loading, otherwise Close; Alt+C always closes
+        // 2. Escape: Cancel active load if loading; if search box focused, clear search or exit box; otherwise Close
         if (e.Key == Key.Escape)
         {
             if (vm.IsLoading)
             {
                 vm.CancelLoad();
+            }
+            else if (SearchTextBox.IsFocused)
+            {
+                if (vm.HasActiveSearchQuery)
+                {
+                    vm.ClearSearch();
+                }
+                else
+                {
+                    FocusActiveList();
+                }
             }
             else
             {
@@ -165,7 +177,27 @@ public partial class DeadLetterInspectorWindow : Window
             return;
         }
 
-        // 3. Cancel active load: Alt+X
+        // 3. Focus Filter/Search box: Cmd+F, Ctrl+F, Alt+F
+        if ((isCmdOrCtrl && e.Key == Key.F) || (isAlt && e.Key == Key.F))
+        {
+            SearchTextBox.Focus();
+            SearchTextBox.SelectAll();
+            e.Handled = true;
+            return;
+        }
+
+        // 4. Bounded Scan +200 for Match: Alt+S
+        if (isAlt && e.Key == Key.S)
+        {
+            if (vm.CanScanForMatch && vm.ScanNextForMatchCommand.CanExecute(null))
+            {
+                vm.ScanNextForMatchCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+        }
+
+        // 5. Cancel active load: Alt+X
         if (isAlt && e.Key == Key.X && vm.CanCancelLoad)
         {
             vm.CancelLoad();
@@ -173,7 +205,7 @@ public partial class DeadLetterInspectorWindow : Window
             return;
         }
 
-        // 4. Toggle Group by Reason: Alt+G
+        // 6. Toggle Group by Reason: Alt+G
         if (isAlt && e.Key == Key.G)
         {
             vm.ToggleGroupByReason();
@@ -181,7 +213,7 @@ public partial class DeadLetterInspectorWindow : Window
             return;
         }
 
-        // 5. Quick Reason Filter Chips: Alt+0 (All) and Alt+1..9
+        // 7. Quick Reason Filter Chips: Alt+0 (All) and Alt+1..9
         if (isAlt)
         {
             int? chipNumber = e.Key switch
@@ -206,7 +238,7 @@ public partial class DeadLetterInspectorWindow : Window
             }
         }
 
-        // 6. Bounded Batch Loading:
+        // 8. Bounded Batch Loading:
         // Load +50: Cmd+Right / Ctrl+Right or Alt+L
         if ((isCmdOrCtrl && !isShift && e.Key == Key.Right) || (isAlt && e.Key == Key.L))
         {
@@ -227,6 +259,33 @@ public partial class DeadLetterInspectorWindow : Window
                 e.Handled = true;
                 return;
             }
+        }
+
+        // 9. When typing in SearchTextBox, allow native editing except Down/Enter helpers
+        if (SearchTextBox.IsFocused)
+        {
+            if (e.Key == Key.Down && !isAlt && !isCmdOrCtrl)
+            {
+                FocusActiveList();
+                e.Handled = true;
+                return;
+            }
+
+            if (e.Key == Key.Enter && !isAlt && !isCmdOrCtrl)
+            {
+                if (vm.FilteredMessages.Count > 0)
+                {
+                    FocusActiveList();
+                }
+                else if (vm.CanScanForMatch && vm.ScanNextForMatchCommand.CanExecute(null))
+                {
+                    vm.ScanNextForMatchCommand.Execute(null);
+                }
+                e.Handled = true;
+                return;
+            }
+
+            return;
         }
 
         // 7. Grouped view navigation & expand/collapse

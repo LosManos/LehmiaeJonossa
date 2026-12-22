@@ -140,7 +140,7 @@
                 BorderThickness="1" 
                 CornerRadius="8" 
                 Padding="0">
-            <Grid RowDefinitions="Auto,Auto,*">
+            <Grid RowDefinitions="Auto,Auto,Auto,*">
                 <!-- Toolbar with View Mode Toggle & Loading Progress -->
                 <Border Grid.Row="0" 
                         Background="{DynamicResource ThemeInputBackgroundBrush}" 
@@ -189,8 +189,71 @@
                     </Grid>
                 </Border>
 
-                <!-- Reason Summary Filter Chips Bar -->
+                <!-- Instant Search & Bounded Scan Bar -->
                 <Border Grid.Row="1"
+                        Background="{DynamicResource ThemeHeaderBackgroundBrush}"
+                        BorderBrush="{DynamicResource ThemeCardBorderBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="14,8">
+                    <StackPanel Spacing="6">
+                        <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+                            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,10,0">
+                                <TextBlock Text="🔎" FontSize="12" VerticalAlignment="Center"/>
+                                <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource ThemeTextSecondaryBrush}" VerticalAlignment="Center">
+                                    <Run TextDecorations="Underline">F</Run><Run>ilter loaded:</Run>
+                                </TextBlock>
+                            </StackPanel>
+
+                            <TextBox x:Name="SearchTextBox"
+                                     Grid.Column="1"
+                                     Text="{Binding SearchQuery, Mode=TwoWay}"
+                                     Watermark="Search Message ID, Seq #, Correlation ID, Reason, Subject, Properties, or Body... (⌘F / Alt+F)"
+                                     FontSize="12"
+                                     Padding="10,5"
+                                     VerticalAlignment="Center"/>
+
+                            <Button Grid.Column="2"
+                                    Command="{Binding ClearSearchCommand}"
+                                    IsVisible="{Binding HasActiveSearchQuery}"
+                                    ToolTip.Tip="Clear search filter (Esc)"
+                                    Padding="8,5"
+                                    Margin="6,0,0,0"
+                                    CornerRadius="5"
+                                    FontSize="11"
+                                    VerticalAlignment="Center">
+                                <TextBlock Text="✕"/>
+                            </Button>
+
+                            <Button Grid.Column="3"
+                                    Command="{Binding ScanNextForMatchCommand}"
+                                    IsEnabled="{Binding CanScanForMatch}"
+                                    ToolTip.Tip="Scan up to 200 more messages in bounded ≤50 chunks until a match is found (Alt+S)"
+                                    Padding="12,5"
+                                    Margin="8,0,0,0"
+                                    CornerRadius="6"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                    <TextBlock Text="📡" FontSize="11" VerticalAlignment="Center"/>
+                                    <TextBlock VerticalAlignment="Center">
+                                        <Run TextDecorations="Underline">S</Run><Run>can +200</Run>
+                                    </TextBlock>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+
+                        <TextBlock IsVisible="{Binding ScanStatusMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                   Text="{Binding ScanStatusMessage}"
+                                   FontSize="11"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource ThemeAccentBrush}"
+                                   Margin="64,0,0,0"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Reason Summary Filter Chips Bar -->
+                <Border Grid.Row="2"
                         IsVisible="{Binding HasReasonSummaries}"
                         Background="{DynamicResource ThemeHeaderBackgroundBrush}"
                         BorderBrush="{DynamicResource ThemeCardBorderBrush}"
@@ -250,7 +313,7 @@
 
                 <!-- Flat Message DataGrid (Visible when not grouped) -->
                 <DataGrid x:Name="MessagesGrid"
-                          Grid.Row="2"
+                          Grid.Row="3"
                           IsVisible="{Binding IsFlatView}"
                           ItemsSource="{Binding FilteredMessages}"
                           SelectedItem="{Binding SelectedMessage, Mode=TwoWay}"
@@ -340,7 +403,7 @@
 
                 <!-- Grouped by Reason View (Visible when IsGroupedByReason is true) -->
                 <ListBox x:Name="ReasonGroupsList"
-                         Grid.Row="2"
+                         Grid.Row="3"
                          IsVisible="{Binding IsGroupedByReason}"
                          ItemsSource="{Binding ReasonGroups}"
                          SelectedItem="{Binding SelectedReasonGroup, Mode=TwoWay}"
@@ -563,7 +626,7 @@
                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                     <TextBlock Text="⌨️" FontSize="13" VerticalAlignment="Center"/>
                     <TextBlock Text="Shortcuts:" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource ThemeTextSecondaryBrush}" VerticalAlignment="Center"/>
-                    <TextBlock Text="↑/↓: Select  •  Alt+0..9: Reason Filter  •  Alt+G: Group  •  ⌘→ / Alt+L: +50  •  ⇧⌘→ / Alt+M: +100  •  Enter: Details  •  F5/⌘R: Refresh" 
+                    <TextBlock Text="⌘F / Alt+F: Filter  •  Alt+S: Scan +200  •  Alt+0..9: Reason  •  Alt+G: Group  •  ⌘→ / Alt+L: +50  •  ⇧⌘→ / Alt+M: +100  •  Enter: Details" 
                                FontSize="11" 
                                Foreground="{DynamicResource ThemeTextMutedBrush}" 
                                VerticalAlignment="Center"/>
