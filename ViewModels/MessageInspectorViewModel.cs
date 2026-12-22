@@ -49,6 +49,8 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanLoadMore))]
+    [NotifyPropertyChangedFor(nameof(CanScanForMatch))]
+    [NotifyPropertyChangedFor(nameof(CanJumpToSequence))]
     [NotifyPropertyChangedFor(nameof(CanCancelLoad))]
     [NotifyPropertyChangedFor(nameof(LoadedSummaryDisplay))]
     private bool _isLoading = false;
@@ -114,6 +116,14 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
     [ObservableProperty]
     private string? _scanStatusMessage;
 
+    [ObservableProperty]
+    private string _jumpSequenceInput = string.Empty;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasActiveSequenceAnchor))]
+    [NotifyPropertyChangedFor(nameof(LoadedSummaryDisplay))]
+    private long? _activeFromSequenceNumber;
+
     partial void OnSearchQueryChanged(string value)
     {
         ScanStatusMessage = null;
@@ -134,9 +144,17 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
 
     public bool HasActiveSearchQuery => !string.IsNullOrWhiteSpace(SearchQuery);
 
+    public bool HasActiveSequenceAnchor => ActiveFromSequenceNumber.HasValue;
+
     public bool HasAnyActiveFilter => HasActiveReasonFilter || HasActiveSearchQuery;
 
     public bool HasReasonSummaries => Messages.Count > 0;
+
+    public bool CanJumpToSequence => !IsLoading && !string.IsNullOrEmpty(EntityName);
+
+    public string LoadedSequenceRangeDisplay => Messages.Count > 0
+        ? $"Loaded range: Seq #{Messages[0].SequenceNumber}–#{Messages[Messages.Count - 1].SequenceNumber}"
+        : string.Empty;
 
     public bool CanLoadMore =>
         !IsLoading &&
@@ -153,6 +171,10 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
     {
         get
         {
+            string anchorPrefix = ActiveFromSequenceNumber.HasValue
+                ? $"From #{ActiveFromSequenceNumber.Value} • "
+                : string.Empty;
+
             string baseSummary;
             if (HasAnyActiveFilter)
             {
@@ -160,7 +182,7 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
             }
             else if (DeadLetterCount > 0 && !IsCapReached && !IsEndReached)
             {
-                return $"Loaded {Messages.Count:N0} of ~{DeadLetterCount:N0}";
+                return $"{anchorPrefix}Loaded {Messages.Count:N0} of ~{DeadLetterCount:N0}";
             }
             else
             {
@@ -170,18 +192,18 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
             if (IsCapReached)
             {
                 return HasAnyActiveFilter
-                    ? $"{baseSummary} (limit {MaxLoadedMessages:N0} reached)"
-                    : $"Loaded {Messages.Count:N0} (limit {MaxLoadedMessages:N0} reached)";
+                    ? $"{anchorPrefix}{baseSummary} (limit {MaxLoadedMessages:N0} reached)"
+                    : $"{anchorPrefix}Loaded {Messages.Count:N0} (limit {MaxLoadedMessages:N0} reached)";
             }
 
             if (IsEndReached)
             {
                 return HasAnyActiveFilter
-                    ? $"{baseSummary} (end of queue)"
-                    : $"Loaded {Messages.Count:N0} (end of queue)";
+                    ? $"{anchorPrefix}{baseSummary} (end of queue)"
+                    : $"{anchorPrefix}Loaded {Messages.Count:N0} (end of queue)";
             }
 
-            return baseSummary;
+            return $"{anchorPrefix}{baseSummary}";
         }
     }
 
@@ -218,6 +240,8 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
         ErrorMessage = null;
         CopyStatusText = "Copy Body";
         SearchQuery = string.Empty;
+        JumpSequenceInput = string.Empty;
+        ActiveFromSequenceNumber = null;
 
         ResetAccumulatedState();
         _peekSession = _monitorService.CreateDeadLetterPeekSession(EntityName, SubscriptionName);
@@ -231,6 +255,54 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
         if (IsLoading || string.IsNullOrEmpty(EntityName)) return;
 
         await DisposeSessionAsync();
+        JumpSequenceInput = string.Empty;
+        ActiveFromSequenceNumber = null;
+        ResetAccumulatedState();
+        _peekSession = _monitorService.CreateDeadLetterPeekSession(EntityName, SubscriptionName);
+
+        await LoadBatchInternalAsync(BatchSize, isInitialLoad: true);
+    }
+
+    [RelayCommand]
+    public async Task JumpToSequenceAsync()
+    {
+        if (IsLoading || string.IsNullOrEmpty(EntityName)) return;
+
+        var trimmed = JumpSequenceInput?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            await ResetSequenceAnchorAsync();
+            return;
+        }
+
+        // Allow optional leading '#' (e.g. "#600") for convenience when pasting from the UI
+        if (trimmed.StartsWith('#'))
+        {
+            trimmed = trimmed.Substring(1).Trim();
+        }
+
+        if (!long.TryParse(trimmed, out long targetSequence) || targetSequence < 0)
+        {
+            ErrorMessage = "Enter a valid non-negative sequence number (e.g. 550).";
+            return;
+        }
+
+        JumpSequenceInput = targetSequence.ToString();
+        ActiveFromSequenceNumber = targetSequence;
+        ResetAccumulatedState(preserveReasonFilter: false);
+        _nextSequenceNumber = targetSequence;
+
+        await LoadBatchInternalAsync(BatchSize, isInitialLoad: true);
+    }
+
+    [RelayCommand]
+    public async Task ResetSequenceAnchorAsync()
+    {
+        if (IsLoading || string.IsNullOrEmpty(EntityName)) return;
+
+        await DisposeSessionAsync();
+        JumpSequenceInput = string.Empty;
+        ActiveFromSequenceNumber = null;
         ResetAccumulatedState();
         _peekSession = _monitorService.CreateDeadLetterPeekSession(EntityName, SubscriptionName);
 
@@ -445,7 +517,7 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
         }
     }
 
-    private void ResetAccumulatedState()
+    private void ResetAccumulatedState(bool preserveReasonFilter = false)
     {
         Messages.Clear();
         FilteredMessages.Clear();
@@ -455,7 +527,10 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
         _expandedReasonGroups.Clear();
         _nextSequenceNumber = null;
         SelectedMessage = null;
-        SelectedReasonFilter = null;
+        if (!preserveReasonFilter)
+        {
+            SelectedReasonFilter = null;
+        }
         SelectedReasonGroup = null;
         ScanStatusMessage = null;
         ErrorMessage = null;
@@ -609,8 +684,10 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
     private void NotifyLoadStateChanged()
     {
         OnPropertyChanged(nameof(LoadedSummaryDisplay));
+        OnPropertyChanged(nameof(LoadedSequenceRangeDisplay));
         OnPropertyChanged(nameof(CanLoadMore));
         OnPropertyChanged(nameof(CanScanForMatch));
+        OnPropertyChanged(nameof(CanJumpToSequence));
         OnPropertyChanged(nameof(CanCancelLoad));
         OnPropertyChanged(nameof(HasReasonSummaries));
         OnPropertyChanged(nameof(HasAnyActiveFilter));

@@ -297,7 +297,11 @@ public class AzureServiceBusMonitorService : IServiceBusMonitorService, IAsyncDi
             CancellationToken ct = default)
         {
             var clampedMax = Math.Clamp(maxMessages, 1, MaxMessagesPerPeekCall);
-            var received = await _receiver.PeekMessagesAsync(clampedMax, fromSequenceNumber: fromSequenceNumber, cancellationToken: ct);
+            // Azure Service Bus ServiceBusReceiver treats fromSequenceNumber: null as
+            // (LastPeekedSequenceNumber + 1) on a reused receiver rather than starting from
+            // the beginning of the DLQ. Passing an explicit 1 when null guarantees consistent start-of-queue peeking.
+            long effectiveFromSequence = fromSequenceNumber ?? 1;
+            var received = await _receiver.PeekMessagesAsync(clampedMax, fromSequenceNumber: effectiveFromSequence, cancellationToken: ct);
             return received.Select(MapDeadLetterMessage).ToList();
         }
 

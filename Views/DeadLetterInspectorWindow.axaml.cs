@@ -144,7 +144,7 @@ public partial class DeadLetterInspectorWindow : Window
             }
         }
 
-        // 2. Escape: Cancel active load if loading; if search box focused, clear search or exit box; otherwise Close
+        // 2. Escape: Cancel active load if loading; if search/jump box focused, clear or exit box; otherwise Close
         if (e.Key == Key.Escape)
         {
             if (vm.IsLoading)
@@ -156,6 +156,17 @@ public partial class DeadLetterInspectorWindow : Window
                 if (vm.HasActiveSearchQuery)
                 {
                     vm.ClearSearch();
+                }
+                else
+                {
+                    FocusActiveList();
+                }
+            }
+            else if (JumpSequenceTextBox.IsFocused)
+            {
+                if (!string.IsNullOrWhiteSpace(vm.JumpSequenceInput))
+                {
+                    vm.JumpSequenceInput = string.Empty;
                 }
                 else
                 {
@@ -182,6 +193,15 @@ public partial class DeadLetterInspectorWindow : Window
         {
             SearchTextBox.Focus();
             SearchTextBox.SelectAll();
+            e.Handled = true;
+            return;
+        }
+
+        // 3b. Focus Jump to Sequence # box: Cmd+J, Ctrl+J, Alt+J
+        if ((isCmdOrCtrl && e.Key == Key.J) || (isAlt && e.Key == Key.J))
+        {
+            JumpSequenceTextBox.Focus();
+            JumpSequenceTextBox.SelectAll();
             e.Handled = true;
             return;
         }
@@ -261,7 +281,7 @@ public partial class DeadLetterInspectorWindow : Window
             }
         }
 
-        // 9. When typing in SearchTextBox, allow native editing except Down/Enter helpers
+        // 9. When typing in SearchTextBox or JumpSequenceTextBox, allow native editing except Down/Enter helpers
         if (SearchTextBox.IsFocused)
         {
             if (e.Key == Key.Down && !isAlt && !isCmdOrCtrl)
@@ -280,6 +300,28 @@ public partial class DeadLetterInspectorWindow : Window
                 else if (vm.CanScanForMatch && vm.ScanNextForMatchCommand.CanExecute(null))
                 {
                     vm.ScanNextForMatchCommand.Execute(null);
+                }
+                e.Handled = true;
+                return;
+            }
+
+            return;
+        }
+
+        if (JumpSequenceTextBox.IsFocused)
+        {
+            if (e.Key == Key.Down && !isAlt && !isCmdOrCtrl)
+            {
+                FocusActiveList();
+                e.Handled = true;
+                return;
+            }
+
+            if (e.Key == Key.Enter && !isAlt && !isCmdOrCtrl)
+            {
+                if (vm.CanJumpToSequence && vm.JumpToSequenceCommand.CanExecute(null))
+                {
+                    vm.JumpToSequenceCommand.Execute(null);
                 }
                 e.Handled = true;
                 return;
