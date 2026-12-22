@@ -9,7 +9,7 @@ namespace LehmiaeJonossa.ViewModels;
 
 public partial class MessageDetailViewModel : ViewModelBase
 {
-    private readonly IReadOnlyList<DeadLetterMessageDetail> _messages;
+    private IReadOnlyList<DeadLetterMessageDetail> _messages;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(PositionDisplay))]
@@ -65,6 +65,26 @@ public partial class MessageDetailViewModel : ViewModelBase
         CurrentIndex++;
         CurrentMessage = _messages[CurrentIndex];
         CurrentMessageChanged?.Invoke(CurrentMessage);
+    }
+
+    public void SetMessages(IReadOnlyList<DeadLetterMessageDetail> messages, int index)
+    {
+        _messages = messages ?? Array.Empty<DeadLetterMessageDetail>();
+        if (_messages.Count == 0)
+        {
+            CurrentIndex = 0;
+            CurrentMessage = null;
+        }
+        else
+        {
+            CurrentIndex = Math.Clamp(index, 0, _messages.Count - 1);
+            CurrentMessage = _messages[CurrentIndex];
+        }
+
+        OnPropertyChanged(nameof(TotalCount));
+        OnPropertyChanged(nameof(PositionDisplay));
+        OnPropertyChanged(nameof(CanGoPrevious));
+        OnPropertyChanged(nameof(CanGoNext));
     }
 
     public void NotifyMessagesUpdated()

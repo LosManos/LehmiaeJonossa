@@ -20,6 +20,7 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
 
     private readonly IServiceBusMonitorService _monitorService;
     private readonly HashSet<long> _loadedSequenceNumbers = new();
+    private readonly HashSet<string> _expandedReasonGroups = new(StringComparer.Ordinal);
 
     private IDeadLetterPeekSession? _peekSession;
     private CancellationTokenSource? _activeLoadCts;
@@ -88,6 +89,32 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
     [ObservableProperty]
     private bool _showKeyboardHints = true;
 
+    partial void OnShowKeyboardHintsChanged(bool value)
+    {
+        if (Messages.Count > 0)
+        {
+            RebuildTriageViews();
+        }
+    }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasActiveReasonFilter))]
+    [NotifyPropertyChangedFor(nameof(LoadedSummaryDisplay))]
+    private string? _selectedReasonFilter;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsFlatView))]
+    private bool _isGroupedByReason = false;
+
+    [ObservableProperty]
+    private DeadLetterReasonGroup? _selectedReasonGroup;
+
+    public bool IsFlatView => !IsGroupedByReason;
+
+    public bool HasActiveReasonFilter => !string.IsNullOrEmpty(SelectedReasonFilter);
+
+    public bool HasReasonSummaries => Messages.Count > 0;
+
     public bool CanLoadMore =>
         !IsLoading &&
         HasMoreMessages &&
@@ -101,26 +128,42 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
     {
         get
         {
+            string baseSummary;
+            if (HasActiveReasonFilter)
+            {
+                baseSummary = $"Showing {FilteredMessages.Count:N0} of {Messages.Count:N0} loaded";
+            }
+            else if (DeadLetterCount > 0 && !IsCapReached && !IsEndReached)
+            {
+                return $"Loaded {Messages.Count:N0} of ~{DeadLetterCount:N0}";
+            }
+            else
+            {
+                baseSummary = $"Loaded {Messages.Count:N0} message{(Messages.Count == 1 ? "" : "s")}";
+            }
+
             if (IsCapReached)
             {
-                return $"Loaded {Messages.Count:N0} (limit {MaxLoadedMessages:N0} reached)";
+                return HasActiveReasonFilter
+                    ? $"{baseSummary} (limit {MaxLoadedMessages:N0} reached)"
+                    : $"Loaded {Messages.Count:N0} (limit {MaxLoadedMessages:N0} reached)";
             }
 
             if (IsEndReached)
             {
-                return $"Loaded {Messages.Count:N0} (end of queue)";
+                return HasActiveReasonFilter
+                    ? $"{baseSummary} (end of queue)"
+                    : $"Loaded {Messages.Count:N0} (end of queue)";
             }
 
-            if (DeadLetterCount > 0)
-            {
-                return $"Loaded {Messages.Count:N0} of ~{DeadLetterCount:N0}";
-            }
-
-            return $"Loaded {Messages.Count:N0} message{(Messages.Count == 1 ? "" : "s")}";
+            return baseSummary;
         }
     }
 
     public ObservableCollection<DeadLetterMessageDetail> Messages { get; } = new();
+    public ObservableCollection<DeadLetterMessageDetail> FilteredMessages { get; } = new();
+    public ObservableCollection<DeadLetterReasonSummary> ReasonSummaries { get; } = new();
+    public ObservableCollection<DeadLetterReasonGroup> ReasonGroups { get; } = new();
 
     public event Action? CloseRequested;
     public event Action<DeadLetterMessageDetail, IReadOnlyList<DeadLetterMessageDetail>, int>? OpenMessageDetailRequested;
@@ -207,9 +250,15 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
     private void ResetAccumulatedState()
     {
         Messages.Clear();
+        FilteredMessages.Clear();
+        ReasonSummaries.Clear();
+        ReasonGroups.Clear();
         _loadedSequenceNumbers.Clear();
+        _expandedReasonGroups.Clear();
         _nextSequenceNumber = null;
         SelectedMessage = null;
+        SelectedReasonFilter = null;
+        SelectedReasonGroup = null;
         ErrorMessage = null;
         IsEndReached = false;
         IsCapReached = false;
@@ -353,6 +402,7 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
             _wasUserCancelled = false;
             IsLoading = false;
             LoadingProgressText = string.Empty;
+            RebuildTriageViews();
             NotifyLoadStateChanged();
         }
     }
@@ -362,18 +412,209 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
         OnPropertyChanged(nameof(LoadedSummaryDisplay));
         OnPropertyChanged(nameof(CanLoadMore));
         OnPropertyChanged(nameof(CanCancelLoad));
+        OnPropertyChanged(nameof(HasReasonSummaries));
+    }
+
+    [RelayCommand]
+    public void SelectReasonFilter(string? reasonKey)
+    {
+        // Clicking the currently active reason chip clears the filter back to "All"
+        if (reasonKey != null && string.Equals(SelectedReasonFilter, reasonKey, StringComparison.Ordinal))
+        {
+            SelectedReasonFilter = null;
+        }
+        else
+        {
+            SelectedReasonFilter = reasonKey;
+        }
+
+        RebuildTriageViews();
+        NotifyLoadStateChanged();
+    }
+
+    public bool SelectReasonFilterByShortcut(int shortcutNumber)
+    {
+        if (shortcutNumber == 0)
+        {
+            SelectReasonFilter(null);
+            return true;
+        }
+
+        var summary = ReasonSummaries.FirstOrDefault(s => s.ShortcutNumber == shortcutNumber);
+        if (summary == null) return false;
+
+        SelectReasonFilter(summary.ReasonKey);
+        return true;
+    }
+
+    [RelayCommand]
+    public void ToggleGroupByReason()
+    {
+        IsGroupedByReason = !IsGroupedByReason;
+        if (IsGroupedByReason && SelectedReasonGroup == null)
+        {
+            SelectedReasonGroup = ReasonGroups.FirstOrDefault();
+        }
+    }
+
+    public void FilterToReasonAndShowList(string reason)
+    {
+        SelectedReasonFilter = reason;
+        IsGroupedByReason = false;
+        RebuildTriageViews();
+        NotifyLoadStateChanged();
+    }
+
+    public void ToggleGroupExpanded(DeadLetterReasonGroup? group)
+    {
+        var target = group ?? SelectedReasonGroup;
+        if (target == null) return;
+
+        target.IsExpanded = !target.IsExpanded;
+        if (target.IsExpanded)
+        {
+            _expandedReasonGroups.Add(target.Reason);
+        }
+        else
+        {
+            _expandedReasonGroups.Remove(target.Reason);
+        }
+    }
+
+    public void OpenGroupDetail(DeadLetterReasonGroup? group, DeadLetterMessageDetail? specificMessage = null)
+    {
+        var targetGroup = group ?? SelectedReasonGroup;
+        if (targetGroup == null || targetGroup.Messages.Count == 0) return;
+
+        var targetMsg = specificMessage ?? targetGroup.SampleMessage;
+        var index = targetGroup.Messages.IndexOf(targetMsg);
+        if (index < 0) index = 0;
+
+        SelectedMessage = targetMsg;
+        OpenMessageDetailRequested?.Invoke(targetMsg, targetGroup.Messages, index);
+    }
+
+    private void RebuildTriageViews()
+    {
+        // 1. Group all loaded messages by normalized DeadLetterReason
+        var groupedAll = Messages
+            .GroupBy(m => m.FormattedDeadLetterReason, StringComparer.Ordinal)
+            .OrderByDescending(g => g.Count())
+            .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        // Reset filter if the selected reason no longer exists in loaded messages
+        if (SelectedReasonFilter != null &&
+            !groupedAll.Any(g => string.Equals(g.Key, SelectedReasonFilter, StringComparison.Ordinal)))
+        {
+            SelectedReasonFilter = null;
+        }
+
+        // 2. Rebuild summary chips (All + each reason ordered by frequency)
+        ReasonSummaries.Clear();
+        if (Messages.Count > 0)
+        {
+            ReasonSummaries.Add(new DeadLetterReasonSummary
+            {
+                ReasonKey = null,
+                Label = "All",
+                Count = Messages.Count,
+                IsSelected = SelectedReasonFilter == null,
+                ShortcutNumber = 0,
+                ShowShortcutHint = ShowKeyboardHints
+            });
+
+            int shortcut = 1;
+            foreach (var group in groupedAll)
+            {
+                ReasonSummaries.Add(new DeadLetterReasonSummary
+                {
+                    ReasonKey = group.Key,
+                    Label = group.Key,
+                    Count = group.Count(),
+                    IsSelected = string.Equals(SelectedReasonFilter, group.Key, StringComparison.Ordinal),
+                    ShortcutNumber = shortcut++,
+                    ShowShortcutHint = ShowKeyboardHints
+                });
+            }
+        }
+
+        // 3. Rebuild FilteredMessages while preserving existing selection when possible
+        var previousSelection = SelectedMessage;
+        FilteredMessages.Clear();
+        foreach (var msg in Messages)
+        {
+            if (SelectedReasonFilter == null ||
+                string.Equals(msg.FormattedDeadLetterReason, SelectedReasonFilter, StringComparison.Ordinal))
+            {
+                FilteredMessages.Add(msg);
+            }
+        }
+
+        if (previousSelection != null && FilteredMessages.Contains(previousSelection))
+        {
+            SelectedMessage = previousSelection;
+        }
+        else
+        {
+            SelectedMessage = FilteredMessages.FirstOrDefault();
+        }
+
+        // 4. Rebuild collapsible ReasonGroups (filtered by SelectedReasonFilter if active)
+        var previousGroupReason = SelectedReasonGroup?.Reason;
+        ReasonGroups.Clear();
+        int totalLoaded = Math.Max(1, Messages.Count);
+
+        foreach (var group in groupedAll)
+        {
+            if (SelectedReasonFilter != null &&
+                !string.Equals(group.Key, SelectedReasonFilter, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var groupMessages = group.ToList();
+            var reasonGroup = new DeadLetterReasonGroup
+            {
+                Reason = group.Key,
+                ShareOfLoaded = groupMessages.Count / (double)totalLoaded,
+                SampleMessage = groupMessages[0],
+                OldestEnqueuedTime = groupMessages.Min(m => m.EnqueuedTime),
+                NewestEnqueuedTime = groupMessages.Max(m => m.EnqueuedTime),
+                Messages = new ObservableCollection<DeadLetterMessageDetail>(groupMessages),
+                IsExpanded = _expandedReasonGroups.Contains(group.Key)
+            };
+            ReasonGroups.Add(reasonGroup);
+        }
+
+        SelectedReasonGroup = previousGroupReason != null
+            ? ReasonGroups.FirstOrDefault(g => string.Equals(g.Reason, previousGroupReason, StringComparison.Ordinal))
+              ?? ReasonGroups.FirstOrDefault()
+            : ReasonGroups.FirstOrDefault();
     }
 
     [RelayCommand]
     public void OpenDetail(DeadLetterMessageDetail? message)
     {
+        if (IsGroupedByReason && message == null)
+        {
+            OpenGroupDetail(SelectedReasonGroup);
+            return;
+        }
+
         var targetMessage = message ?? SelectedMessage;
         if (targetMessage == null) return;
 
-        var index = Messages.IndexOf(targetMessage);
-        if (index < 0) index = 0;
+        var list = FilteredMessages.Count > 0 ? FilteredMessages : Messages;
+        var index = list.IndexOf(targetMessage);
+        if (index < 0)
+        {
+            list = Messages;
+            index = list.IndexOf(targetMessage);
+            if (index < 0) index = 0;
+        }
 
-        OpenMessageDetailRequested?.Invoke(targetMessage, Messages, index);
+        OpenMessageDetailRequested?.Invoke(targetMessage, list, index);
     }
 
     [RelayCommand]

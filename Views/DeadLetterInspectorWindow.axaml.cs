@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Linq;
 using Avalonia.Controls;
@@ -30,7 +31,7 @@ public partial class DeadLetterInspectorWindow : Window
             vm.CloseRequested += OnCloseRequested;
             vm.OpenMessageDetailRequested += OnOpenMessageDetailRequested;
             vm.PropertyChanged += OnViewModelPropertyChanged;
-            vm.Messages.CollectionChanged += OnMessagesCollectionChanged;
+            vm.FilteredMessages.CollectionChanged += OnFilteredMessagesCollectionChanged;
 
             SyncSelection();
         }
@@ -38,7 +39,7 @@ public partial class DeadLetterInspectorWindow : Window
 
         Avalonia.Threading.Dispatcher.UIThread.Post(() =>
         {
-            MessagesGrid.Focus();
+            FocusActiveList();
         });
     }
 
@@ -49,7 +50,7 @@ public partial class DeadLetterInspectorWindow : Window
             vm.CloseRequested -= OnCloseRequested;
             vm.OpenMessageDetailRequested -= OnOpenMessageDetailRequested;
             vm.PropertyChanged -= OnViewModelPropertyChanged;
-            vm.Messages.CollectionChanged -= OnMessagesCollectionChanged;
+            vm.FilteredMessages.CollectionChanged -= OnFilteredMessagesCollectionChanged;
             vm.CancelLoad();
             _ = vm.DisposeSessionAsync();
         }
@@ -59,7 +60,19 @@ public partial class DeadLetterInspectorWindow : Window
         base.OnClosed(e);
     }
 
-    private void OnMessagesCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    private void FocusActiveList()
+    {
+        if (DataContext is MessageInspectorViewModel vm && vm.IsGroupedByReason)
+        {
+            ReasonGroupsList.Focus();
+        }
+        else
+        {
+            MessagesGrid.Focus();
+        }
+    }
+
+    private void OnFilteredMessagesCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
         if (_activeDetailWindow?.DataContext is MessageDetailViewModel detailVm)
         {
@@ -70,25 +83,30 @@ public partial class DeadLetterInspectorWindow : Window
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         if (e.PropertyName == nameof(MessageInspectorViewModel.SelectedMessage) ||
-            e.PropertyName == nameof(MessageInspectorViewModel.IsLoading))
+            e.PropertyName == nameof(MessageInspectorViewModel.IsLoading) ||
+            e.PropertyName == nameof(MessageInspectorViewModel.SelectedReasonFilter))
         {
             SyncSelection();
+        }
+        else if (e.PropertyName == nameof(MessageInspectorViewModel.IsGroupedByReason))
+        {
+            Avalonia.Threading.Dispatcher.UIThread.Post(FocusActiveList);
         }
     }
 
     private void SyncSelection()
     {
-        if (DataContext is MessageInspectorViewModel vm && vm.Messages.Count > 0)
+        if (DataContext is MessageInspectorViewModel vm && vm.FilteredMessages.Count > 0)
         {
-            if (vm.SelectedMessage == null)
+            if (vm.SelectedMessage == null || !vm.FilteredMessages.Contains(vm.SelectedMessage))
             {
-                vm.SelectedMessage = vm.Messages[0];
+                vm.SelectedMessage = vm.FilteredMessages[0];
             }
             if (!Equals(MessagesGrid.SelectedItem, vm.SelectedMessage))
             {
                 MessagesGrid.SelectedItem = vm.SelectedMessage;
             }
-            var idx = vm.Messages.IndexOf(vm.SelectedMessage);
+            var idx = vm.FilteredMessages.IndexOf(vm.SelectedMessage);
             if (idx >= 0 && MessagesGrid.SelectedIndex != idx)
             {
                 MessagesGrid.SelectedIndex = idx;
@@ -155,7 +173,40 @@ public partial class DeadLetterInspectorWindow : Window
             return;
         }
 
-        // 4. Bounded Batch Loading:
+        // 4. Toggle Group by Reason: Alt+G
+        if (isAlt && e.Key == Key.G)
+        {
+            vm.ToggleGroupByReason();
+            e.Handled = true;
+            return;
+        }
+
+        // 5. Quick Reason Filter Chips: Alt+0 (All) and Alt+1..9
+        if (isAlt)
+        {
+            int? chipNumber = e.Key switch
+            {
+                Key.D0 or Key.NumPad0 => 0,
+                Key.D1 or Key.NumPad1 => 1,
+                Key.D2 or Key.NumPad2 => 2,
+                Key.D3 or Key.NumPad3 => 3,
+                Key.D4 or Key.NumPad4 => 4,
+                Key.D5 or Key.NumPad5 => 5,
+                Key.D6 or Key.NumPad6 => 6,
+                Key.D7 or Key.NumPad7 => 7,
+                Key.D8 or Key.NumPad8 => 8,
+                Key.D9 or Key.NumPad9 => 9,
+                _ => null
+            };
+
+            if (chipNumber.HasValue && vm.SelectReasonFilterByShortcut(chipNumber.Value))
+            {
+                e.Handled = true;
+                return;
+            }
+        }
+
+        // 6. Bounded Batch Loading:
         // Load +50: Cmd+Right / Ctrl+Right or Alt+L
         if ((isCmdOrCtrl && !isShift && e.Key == Key.Right) || (isAlt && e.Key == Key.L))
         {
@@ -178,15 +229,46 @@ public partial class DeadLetterInspectorWindow : Window
             }
         }
 
-        // 4. Up / Down (or Cmd+Up / Cmd+Down) message navigation when grid is not focused
+        // 7. Grouped view navigation & expand/collapse
+        if (vm.IsGroupedByReason)
+        {
+            if (e.Key == Key.Space && !isAlt && !isCmdOrCtrl)
+            {
+                vm.ToggleGroupExpanded(vm.SelectedReasonGroup);
+                e.Handled = true;
+                return;
+            }
+
+            if ((e.Key == Key.Right || e.Key == Key.Left) && !isAlt && !isCmdOrCtrl && vm.SelectedReasonGroup != null)
+            {
+                bool shouldExpand = e.Key == Key.Right;
+                if (vm.SelectedReasonGroup.IsExpanded != shouldExpand)
+                {
+                    vm.ToggleGroupExpanded(vm.SelectedReasonGroup);
+                }
+                e.Handled = true;
+                return;
+            }
+
+            if (e.Key == Key.Enter || (isAlt && e.Key == Key.D))
+            {
+                vm.OpenGroupDetail(vm.SelectedReasonGroup);
+                e.Handled = true;
+                return;
+            }
+
+            return;
+        }
+
+        // 8. Flat view Up / Down (or Cmd+Up / Cmd+Down) message navigation when grid is not focused
         if ((isCmdOrCtrl && (e.Key == Key.Up || e.Key == Key.Down)) || (!MessagesGrid.IsFocused && (e.Key == Key.Up || e.Key == Key.Down)))
         {
-            if (vm.Messages.Count > 0)
+            if (vm.FilteredMessages.Count > 0)
             {
                 int nextIdx = MessagesGrid.SelectedIndex;
                 if (e.Key == Key.Down)
                 {
-                    nextIdx = Math.Min(nextIdx + 1, vm.Messages.Count - 1);
+                    nextIdx = Math.Min(nextIdx + 1, vm.FilteredMessages.Count - 1);
                 }
                 else
                 {
@@ -194,7 +276,7 @@ public partial class DeadLetterInspectorWindow : Window
                 }
 
                 MessagesGrid.SelectedIndex = nextIdx;
-                vm.SelectedMessage = vm.Messages[nextIdx];
+                vm.SelectedMessage = vm.FilteredMessages[nextIdx];
                 MessagesGrid.SelectedItem = vm.SelectedMessage;
                 MessagesGrid.ScrollIntoView(vm.SelectedMessage, null);
                 MessagesGrid.Focus();
@@ -203,7 +285,7 @@ public partial class DeadLetterInspectorWindow : Window
             }
         }
 
-        // 5. Enter or Space or Alt+D: Open details for selected message
+        // 9. Enter or Space or Alt+D: Open details for selected message
         if (e.Key == Key.Enter || (e.Key == Key.Space && MessagesGrid.IsFocused) || (isAlt && e.Key == Key.D))
         {
             e.Handled = true;
@@ -215,19 +297,19 @@ public partial class DeadLetterInspectorWindow : Window
     private void OpenSelectedMessageDetail()
     {
         var vm = DataContext as MessageInspectorViewModel;
-        if (vm == null || vm.Messages.Count == 0) return;
+        if (vm == null || vm.FilteredMessages.Count == 0) return;
 
         var target = vm.SelectedMessage
             ?? MessagesGrid.SelectedItem as DeadLetterMessageDetail
-            ?? (MessagesGrid.SelectedIndex >= 0 && MessagesGrid.SelectedIndex < vm.Messages.Count ? vm.Messages[MessagesGrid.SelectedIndex] : null)
-            ?? vm.Messages.FirstOrDefault();
+            ?? (MessagesGrid.SelectedIndex >= 0 && MessagesGrid.SelectedIndex < vm.FilteredMessages.Count ? vm.FilteredMessages[MessagesGrid.SelectedIndex] : null)
+            ?? vm.FilteredMessages.FirstOrDefault();
 
         if (target != null)
         {
             vm.SelectedMessage = target;
             MessagesGrid.SelectedItem = target;
-            var index = vm.Messages.IndexOf(target);
-            OpenDetailWindow(vm.Messages, index >= 0 ? index : 0);
+            var index = vm.FilteredMessages.IndexOf(target);
+            OpenDetailWindow(vm.FilteredMessages, index >= 0 ? index : 0);
         }
     }
 
@@ -236,9 +318,60 @@ public partial class DeadLetterInspectorWindow : Window
         Close();
     }
 
-    private void OnOpenMessageDetailRequested(DeadLetterMessageDetail message, System.Collections.Generic.IReadOnlyList<DeadLetterMessageDetail> messages, int index)
+    private void OnOpenMessageDetailRequested(DeadLetterMessageDetail message, IReadOnlyList<DeadLetterMessageDetail> messages, int index)
     {
         OpenDetailWindow(messages, index);
+    }
+
+    private void OnReasonChipClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is DeadLetterReasonSummary summary && DataContext is MessageInspectorViewModel vm)
+        {
+            vm.SelectReasonFilter(summary.ReasonKey);
+        }
+    }
+
+    private void OnToggleGroupExpandedClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is DeadLetterReasonGroup group && DataContext is MessageInspectorViewModel vm)
+        {
+            vm.SelectedReasonGroup = group;
+            vm.ToggleGroupExpanded(group);
+        }
+    }
+
+    private void OnFilterGroupToListClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is DeadLetterReasonGroup group && DataContext is MessageInspectorViewModel vm)
+        {
+            vm.FilterToReasonAndShowList(group.Reason);
+        }
+    }
+
+    private void OnInspectGroupClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is DeadLetterReasonGroup group && DataContext is MessageInspectorViewModel vm)
+        {
+            vm.SelectedReasonGroup = group;
+            vm.OpenGroupDetail(group);
+        }
+    }
+
+    private void OnGroupMessageDetailsClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is DeadLetterMessageDetail msg && DataContext is MessageInspectorViewModel vm)
+        {
+            var owningGroup = vm.ReasonGroups.FirstOrDefault(g => g.Messages.Contains(msg));
+            if (owningGroup != null)
+            {
+                vm.SelectedReasonGroup = owningGroup;
+                vm.OpenGroupDetail(owningGroup, msg);
+            }
+            else
+            {
+                vm.OpenDetail(msg);
+            }
+        }
     }
 
     private void OnDetailsButtonClick(object? sender, RoutedEventArgs e)
@@ -247,8 +380,8 @@ public partial class DeadLetterInspectorWindow : Window
         {
             vm.SelectedMessage = msg;
             MessagesGrid.SelectedItem = msg;
-            var index = vm.Messages.IndexOf(msg);
-            OpenDetailWindow(vm.Messages, index >= 0 ? index : 0);
+            var index = vm.FilteredMessages.IndexOf(msg);
+            OpenDetailWindow(vm.FilteredMessages, index >= 0 ? index : 0);
         }
         else
         {
@@ -279,27 +412,24 @@ public partial class DeadLetterInspectorWindow : Window
             // If detail window is open, update it in-place
             if (_activeDetailWindow != null && vm.SelectedMessage != null && _activeDetailWindow.DataContext is MessageDetailViewModel detailVm)
             {
-                var index = vm.Messages.IndexOf(vm.SelectedMessage);
+                var index = vm.FilteredMessages.IndexOf(vm.SelectedMessage);
                 if (index >= 0)
                 {
-                    detailVm.CurrentIndex = Math.Clamp(index, 0, vm.Messages.Count - 1);
-                    detailVm.CurrentMessage = vm.Messages[detailVm.CurrentIndex];
+                    detailVm.SetMessages(vm.FilteredMessages, index);
                 }
             }
         }
     }
 
-    private void OpenDetailWindow(System.Collections.Generic.IReadOnlyList<DeadLetterMessageDetail> messages, int index)
+    private void OpenDetailWindow(IReadOnlyList<DeadLetterMessageDetail> messages, int index)
     {
         if (messages.Count == 0) return;
 
         if (_activeDetailWindow != null)
         {
-            // Update existing detail window
             if (_activeDetailWindow.DataContext is MessageDetailViewModel existingVm)
             {
-                existingVm.CurrentIndex = Math.Clamp(index, 0, messages.Count - 1);
-                existingVm.CurrentMessage = messages[existingVm.CurrentIndex];
+                existingVm.SetMessages(messages, index);
             }
             _activeDetailWindow.Activate();
             return;
@@ -334,8 +464,11 @@ public partial class DeadLetterInspectorWindow : Window
             try
             {
                 vm.SelectedMessage = message;
-                MessagesGrid.SelectedItem = message;
-                MessagesGrid.ScrollIntoView(message, null);
+                if (vm.IsFlatView && vm.FilteredMessages.Contains(message))
+                {
+                    MessagesGrid.SelectedItem = message;
+                    MessagesGrid.ScrollIntoView(message, null);
+                }
             }
             finally
             {

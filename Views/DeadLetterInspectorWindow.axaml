@@ -4,15 +4,49 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:vm="using:LehmiaeJonossa.ViewModels"
         xmlns:models="using:LehmiaeJonossa.Models"
-        mc:Ignorable="d" d:DesignWidth="1050" d:DesignHeight="680"
+        mc:Ignorable="d" d:DesignWidth="1180" d:DesignHeight="720"
         x:Class="LehmiaeJonossa.Views.DeadLetterInspectorWindow"
         x:DataType="vm:MessageInspectorViewModel"
         Title="{Binding EntityDisplayName, StringFormat='Dead Letter Inspector - {0}'}"
         Icon="/Assets/app-icon.ico"
-        Width="1050" Height="680"
-        MinWidth="800" MinHeight="500"
+        Width="1180" Height="720"
+        MinWidth="860" MinHeight="520"
         WindowStartupLocation="CenterOwner"
         Background="{DynamicResource ThemeBackgroundBrush}">
+
+    <Window.Styles>
+        <Style Selector="Button.ReasonChip">
+            <Setter Property="Background" Value="{DynamicResource ThemeCardBackgroundBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource ThemeTextPrimaryBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ThemeCardBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="14"/>
+            <Setter Property="Padding" Value="10,4"/>
+            <Setter Property="Cursor" Value="Hand"/>
+        </Style>
+        <Style Selector="Button.ReasonChip:pointerover">
+            <Setter Property="BorderBrush" Value="{DynamicResource ThemeAccentBrush}"/>
+        </Style>
+        <Style Selector="Button.ReasonChip.Active">
+            <Setter Property="Background" Value="{DynamicResource ThemeAccentBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource ThemeAccentForegroundBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ThemeAccentBrush}"/>
+        </Style>
+        <Style Selector="Button.ToggleActive">
+            <Setter Property="Background" Value="{DynamicResource ThemeAccentBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource ThemeAccentForegroundBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ThemeAccentBrush}"/>
+        </Style>
+        <Style Selector="ListBox#ReasonGroupsList ListBoxItem">
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Margin" Value="0,0,0,8"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        </Style>
+        <Style Selector="ListBox#ReasonGroupsList ListBoxItem:selected Border.GroupCard">
+            <Setter Property="BorderBrush" Value="{DynamicResource ThemeAccentBrush}"/>
+            <Setter Property="BorderThickness" Value="2"/>
+        </Style>
+    </Window.Styles>
 
     <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" Margin="24,24,24,14">
         <!-- Window Header -->
@@ -99,15 +133,15 @@
             </StackPanel>
         </Border>
 
-        <!-- Message List Card -->
+        <!-- Message List & Triage Card -->
         <Border Grid.Row="2" 
                 Background="{DynamicResource ThemeCardBackgroundBrush}" 
                 BorderBrush="{DynamicResource ThemeCardBorderBrush}" 
                 BorderThickness="1" 
                 CornerRadius="8" 
                 Padding="0">
-            <Grid RowDefinitions="Auto,*">
-                <!-- Toolbar with hint -->
+            <Grid RowDefinitions="Auto,Auto,*">
+                <!-- Toolbar with View Mode Toggle & Loading Progress -->
                 <Border Grid.Row="0" 
                         Background="{DynamicResource ThemeInputBackgroundBrush}" 
                         BorderBrush="{DynamicResource ThemeCardBorderBrush}" 
@@ -117,30 +151,108 @@
                     <Grid ColumnDefinitions="*,Auto">
                         <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                             <TextBlock Text="📋 Messages in DLQ" FontWeight="Bold" FontSize="13"/>
-                            <TextBlock Text="— Click or double-click any row to view full details" 
+                            <TextBlock Text="— Filter by failure reason or group patterns below" 
                                        FontSize="12" 
                                        Foreground="{DynamicResource ThemeTextSecondaryBrush}" 
                                        VerticalAlignment="Center"/>
                         </StackPanel>
 
-                        <!-- Loading Indicator & Progress -->
-                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center" IsVisible="{Binding IsLoading}">
-                            <TextBlock Text="{Binding LoadingProgressText}"
-                                       FontSize="11"
-                                       FontWeight="SemiBold"
-                                       Foreground="{DynamicResource ThemeTextSecondaryBrush}"
-                                       VerticalAlignment="Center"/>
-                            <ProgressBar IsIndeterminate="True"
-                                         Width="120" Height="4"
-                                         VerticalAlignment="Center"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                            <!-- Loading Indicator & Progress -->
+                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" IsVisible="{Binding IsLoading}">
+                                <TextBlock Text="{Binding LoadingProgressText}"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource ThemeTextSecondaryBrush}"
+                                           VerticalAlignment="Center"/>
+                                <ProgressBar IsIndeterminate="True"
+                                             Width="100" Height="4"
+                                             VerticalAlignment="Center"/>
+                            </StackPanel>
+
+                            <!-- Group by Reason Toggle -->
+                            <Button Command="{Binding ToggleGroupByReasonCommand}"
+                                    Classes.ToggleActive="{Binding IsGroupedByReason}"
+                                    ToolTip.Tip="Toggle Group by Reason view (Alt+G)"
+                                    Padding="10,5"
+                                    CornerRadius="6"
+                                    FontSize="12"
+                                    FontWeight="SemiBold">
+                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <TextBlock Text="🗂️" FontSize="12" VerticalAlignment="Center"/>
+                                    <TextBlock VerticalAlignment="Center">
+                                        <Run TextDecorations="Underline">G</Run><Run>roup by Reason</Run>
+                                    </TextBlock>
+                                </StackPanel>
+                            </Button>
                         </StackPanel>
                     </Grid>
                 </Border>
 
-                <!-- Row-by-Row Paged Message DataGrid -->
+                <!-- Reason Summary Filter Chips Bar -->
+                <Border Grid.Row="1"
+                        IsVisible="{Binding HasReasonSummaries}"
+                        Background="{DynamicResource ThemeHeaderBackgroundBrush}"
+                        BorderBrush="{DynamicResource ThemeCardBorderBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="14,8">
+                    <Grid ColumnDefinitions="Auto,*">
+                        <TextBlock Grid.Column="0"
+                                   Text="Reasons:"
+                                   FontSize="11"
+                                   FontWeight="Bold"
+                                   Foreground="{DynamicResource ThemeTextSecondaryBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,10,0"/>
+                        <ScrollViewer Grid.Column="1"
+                                      MaxHeight="74"
+                                      VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled">
+                            <ItemsControl ItemsSource="{Binding ReasonSummaries}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <WrapPanel Orientation="Horizontal"/>
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate DataType="models:DeadLetterReasonSummary">
+                                        <Button Click="OnReasonChipClick"
+                                                Tag="{Binding}"
+                                                Classes="ReasonChip"
+                                                Classes.Active="{Binding IsSelected}"
+                                                ToolTip.Tip="{Binding ToolTipText}"
+                                                Margin="0,0,6,4">
+                                            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding DisplayText}"
+                                                           FontSize="11"
+                                                           FontWeight="SemiBold"
+                                                           VerticalAlignment="Center"/>
+                                                <Border IsVisible="{Binding IsShortcutBadgeVisible}"
+                                                        Background="{DynamicResource ThemeBackgroundBrush}"
+                                                        BorderBrush="{DynamicResource ThemeCardBorderBrush}"
+                                                        BorderThickness="1"
+                                                        CornerRadius="4"
+                                                        Padding="4,1"
+                                                        VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding ShortcutBadge}"
+                                                               FontSize="9"
+                                                               FontWeight="Bold"
+                                                               Foreground="{DynamicResource ThemeTextSecondaryBrush}"/>
+                                                </Border>
+                                            </StackPanel>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+
+                <!-- Flat Message DataGrid (Visible when not grouped) -->
                 <DataGrid x:Name="MessagesGrid"
-                          Grid.Row="1"
-                          ItemsSource="{Binding Messages}"
+                          Grid.Row="2"
+                          IsVisible="{Binding IsFlatView}"
+                          ItemsSource="{Binding FilteredMessages}"
                           SelectedItem="{Binding SelectedMessage, Mode=TwoWay}"
                           AutoGenerateColumns="False"
                           IsReadOnly="True"
@@ -156,30 +268,57 @@
                         <!-- 1. Enqueued Time -->
                         <DataGridTextColumn Header="Time" 
                                             Binding="{Binding FormattedEnqueuedTime}" 
-                                            Width="160"/>
+                                            Width="145"/>
 
-                        <!-- 2. Message ID -->
+                        <!-- 2. Dead Letter Reason -->
+                        <DataGridTemplateColumn Header="Dead Letter Reason" Width="195">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate DataType="models:DeadLetterMessageDetail">
+                                    <Border Background="{DynamicResource ThemeAlertRedBackgroundBrush}"
+                                            BorderBrush="{DynamicResource ThemeAlertRedBorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Padding="6,2"
+                                            Margin="4,3"
+                                            HorizontalAlignment="Left"
+                                            VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding FormattedDeadLetterReason}"
+                                                   FontSize="11"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource ThemeAlertRedBrush}"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                    </Border>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+
+                        <!-- 3. Subject -->
+                        <DataGridTextColumn Header="Subject" 
+                                            Binding="{Binding FormattedSubject}" 
+                                            Width="145"/>
+
+                        <!-- 4. Message ID -->
                         <DataGridTextColumn Header="Message ID" 
                                             Binding="{Binding MessageId}" 
-                                            Width="190"/>
+                                            Width="150"/>
 
-                        <!-- 3. Sequence Number -->
-                        <DataGridTextColumn Header="Sequence #" 
+                        <!-- 5. Sequence Number -->
+                        <DataGridTextColumn Header="Seq #" 
                                             Binding="{Binding SequenceNumber}" 
-                                            Width="110"/>
-
-                        <!-- 4. Number of Tries -->
-                        <DataGridTextColumn Header="Tries" 
-                                            Binding="{Binding DeliveryCount}" 
                                             Width="75"/>
 
-                        <!-- 5. First X Characters in Message -->
+                        <!-- 6. Number of Tries -->
+                        <DataGridTextColumn Header="Tries" 
+                                            Binding="{Binding DeliveryCount}" 
+                                            Width="58"/>
+
+                        <!-- 7. Message Payload Preview -->
                         <DataGridTextColumn Header="Message Payload Preview" 
                                             Binding="{Binding BodyPreview}" 
                                             Width="*"/>
 
                         <!-- Action: Open Detail Window -->
-                        <DataGridTemplateColumn Header="Action" Width="120">
+                        <DataGridTemplateColumn Header="Action" Width="105">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate DataType="models:DeadLetterMessageDetail">
                                     <Button Click="OnDetailsButtonClick" 
@@ -198,6 +337,138 @@
                         </DataGridTemplateColumn>
                     </DataGrid.Columns>
                 </DataGrid>
+
+                <!-- Grouped by Reason View (Visible when IsGroupedByReason is true) -->
+                <ListBox x:Name="ReasonGroupsList"
+                         Grid.Row="2"
+                         IsVisible="{Binding IsGroupedByReason}"
+                         ItemsSource="{Binding ReasonGroups}"
+                         SelectedItem="{Binding SelectedReasonGroup, Mode=TwoWay}"
+                         Background="Transparent"
+                         BorderThickness="0"
+                         Padding="12">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate DataType="models:DeadLetterReasonGroup">
+                            <Border Classes="GroupCard"
+                                    Background="{DynamicResource ThemeInputBackgroundBrush}"
+                                    BorderBrush="{DynamicResource ThemeCardBorderBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="12">
+                                <StackPanel Spacing="8">
+                                    <!-- Group Header Row -->
+                                    <Grid ColumnDefinitions="Auto,*,Auto">
+                                        <Button Grid.Column="0"
+                                                Click="OnToggleGroupExpandedClick"
+                                                Tag="{Binding}"
+                                                ToolTip.Tip="Expand / Collapse group (Space or →/←)"
+                                                Background="Transparent"
+                                                BorderThickness="0"
+                                                Padding="4,2"
+                                                Margin="0,0,8,0"
+                                                VerticalAlignment="Center"
+                                                Cursor="Hand">
+                                            <TextBlock Text="{Binding ExpandIcon}"
+                                                       FontSize="12"
+                                                       FontWeight="Bold"
+                                                       Foreground="{DynamicResource ThemeTextSecondaryBrush}"/>
+                                        </Button>
+
+                                        <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                <Border Background="{DynamicResource ThemeAlertRedBackgroundBrush}"
+                                                        BorderBrush="{DynamicResource ThemeAlertRedBorderBrush}"
+                                                        BorderThickness="1"
+                                                        CornerRadius="4"
+                                                        Padding="8,2">
+                                                    <TextBlock Text="{Binding Reason}"
+                                                               FontSize="12"
+                                                               FontWeight="Bold"
+                                                               Foreground="{DynamicResource ThemeAlertRedBrush}"/>
+                                                </Border>
+
+                                                <Border Background="{DynamicResource ThemeCardBackgroundBrush}"
+                                                        BorderBrush="{DynamicResource ThemeCardBorderBrush}"
+                                                        BorderThickness="1"
+                                                        CornerRadius="4"
+                                                        Padding="7,2">
+                                                    <TextBlock Text="{Binding CountDisplay}"
+                                                               FontSize="11"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="{DynamicResource ThemeTextPrimaryBrush}"/>
+                                                </Border>
+
+                                                <TextBlock Text="{Binding TimeRangeDisplay}"
+                                                           FontSize="11"
+                                                           Foreground="{DynamicResource ThemeTextMutedBrush}"
+                                                           VerticalAlignment="Center"/>
+                                            </StackPanel>
+
+                                            <TextBlock Text="{Binding SampleErrorPreview}"
+                                                       FontSize="11"
+                                                       Foreground="{DynamicResource ThemeTextSecondaryBrush}"
+                                                       TextWrapping="Wrap"/>
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" Margin="12,0,0,0">
+                                            <Button Click="OnFilterGroupToListClick"
+                                                    Tag="{Binding}"
+                                                    ToolTip.Tip="Switch to flat list filtered to this reason"
+                                                    Padding="10,5"
+                                                    CornerRadius="5"
+                                                    FontSize="11">
+                                                <TextBlock Text="Filter List"/>
+                                            </Button>
+                                            <Button Click="OnInspectGroupClick"
+                                                    Tag="{Binding}"
+                                                    ToolTip.Tip="Inspect messages in this group (Enter or Alt+D)"
+                                                    Classes="ActionPrimary"
+                                                    Padding="10,5"
+                                                    CornerRadius="5"
+                                                    FontSize="11"
+                                                    FontWeight="SemiBold">
+                                                <TextBlock Text="Inspect ↗"/>
+                                            </Button>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <!-- Expanded Individual Messages List -->
+                                    <Border IsVisible="{Binding IsExpanded}"
+                                            Background="{DynamicResource ThemeCardBackgroundBrush}"
+                                            BorderBrush="{DynamicResource ThemeCardBorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            Padding="6">
+                                        <ItemsControl ItemsSource="{Binding Messages}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate DataType="models:DeadLetterMessageDetail">
+                                                    <Border BorderBrush="{DynamicResource ThemeCardBorderBrush}"
+                                                            BorderThickness="0,0,0,1"
+                                                            Padding="8,5">
+                                                        <Grid ColumnDefinitions="145,145,75,*,Auto">
+                                                            <TextBlock Grid.Column="0" Text="{Binding FormattedEnqueuedTime}" FontSize="11" VerticalAlignment="Center"/>
+                                                            <TextBlock Grid.Column="1" Text="{Binding MessageId}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="6,0"/>
+                                                            <TextBlock Grid.Column="2" Text="{Binding SequenceNumber, StringFormat='#{0}'}" FontSize="11" Foreground="{DynamicResource ThemeTextMutedBrush}" VerticalAlignment="Center"/>
+                                                            <TextBlock Grid.Column="3" Text="{Binding BodyPreview}" FontSize="11" Foreground="{DynamicResource ThemeTextSecondaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="6,0"/>
+                                                            <Button Grid.Column="4"
+                                                                    Click="OnGroupMessageDetailsClick"
+                                                                    Tag="{Binding}"
+                                                                    Padding="8,3"
+                                                                    FontSize="11"
+                                                                    CornerRadius="4">
+                                                                <TextBlock Text="Details ↗"/>
+                                                            </Button>
+                                                        </Grid>
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
             </Grid>
         </Border>
 
@@ -292,7 +563,7 @@
                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                     <TextBlock Text="⌨️" FontSize="13" VerticalAlignment="Center"/>
                     <TextBlock Text="Shortcuts:" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource ThemeTextSecondaryBrush}" VerticalAlignment="Center"/>
-                    <TextBlock Text="↑/↓: Select  •  ⌘→ / Alt+L: Load +50  •  ⇧⌘→ / Alt+M: Load +100  •  Enter: Details  •  F5 / ⌘R / Alt+R: Refresh  •  Esc: Cancel / Close" 
+                    <TextBlock Text="↑/↓: Select  •  Alt+0..9: Reason Filter  •  Alt+G: Group  •  ⌘→ / Alt+L: +50  •  ⇧⌘→ / Alt+M: +100  •  Enter: Details  •  F5/⌘R: Refresh" 
                                FontSize="11" 
                                Foreground="{DynamicResource ThemeTextMutedBrush}" 
                                VerticalAlignment="Center"/>
