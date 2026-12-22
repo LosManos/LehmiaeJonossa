@@ -189,15 +189,15 @@
                     </Grid>
                 </Border>
 
-                <!-- Instant Search & Bounded Scan Bar -->
+                <!-- Instant Search, Bounded Scan & Sequence Jump Bar -->
                 <Border Grid.Row="1"
                         Background="{DynamicResource ThemeHeaderBackgroundBrush}"
                         BorderBrush="{DynamicResource ThemeCardBorderBrush}"
                         BorderThickness="0,0,0,1"
                         Padding="14,8">
                     <StackPanel Spacing="6">
-                        <Grid ColumnDefinitions="Auto,*,Auto,Auto">
-                            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,10,0">
+                        <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto,Auto,Auto,Auto">
+                            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,8,0">
                                 <TextBlock Text="🔎" FontSize="12" VerticalAlignment="Center"/>
                                 <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource ThemeTextSecondaryBrush}" VerticalAlignment="Center">
                                     <Run TextDecorations="Underline">F</Run><Run>ilter loaded:</Run>
@@ -207,7 +207,7 @@
                             <TextBox x:Name="SearchTextBox"
                                      Grid.Column="1"
                                      Text="{Binding SearchQuery, Mode=TwoWay}"
-                                     Watermark="Search Message ID, Seq #, Correlation ID, Reason, Subject, Properties, or Body... (⌘F / Alt+F)"
+                                     Watermark="Search ID, Seq #, Correlation, Reason, Subject, Properties, or Body... (⌘F / Alt+F)"
                                      FontSize="12"
                                      Padding="10,5"
                                      VerticalAlignment="Center"/>
@@ -228,7 +228,7 @@
                                     Command="{Binding ScanNextForMatchCommand}"
                                     IsEnabled="{Binding CanScanForMatch}"
                                     ToolTip.Tip="Scan up to 200 more messages in bounded ≤50 chunks until a match is found (Alt+S)"
-                                    Padding="12,5"
+                                    Padding="10,5"
                                     Margin="8,0,0,0"
                                     CornerRadius="6"
                                     FontSize="12"
@@ -241,14 +241,74 @@
                                     </TextBlock>
                                 </StackPanel>
                             </Button>
+
+                            <!-- Divider -->
+                            <Border Grid.Column="4"
+                                    Width="1"
+                                    Height="22"
+                                    Background="{DynamicResource ThemeCardBorderBrush}"
+                                    Margin="12,0"
+                                    VerticalAlignment="Center"/>
+
+                            <!-- Jump to Sequence # -->
+                            <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="5" VerticalAlignment="Center" Margin="0,0,8,0">
+                                <TextBlock Text="⏭" FontSize="12" VerticalAlignment="Center"/>
+                                <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource ThemeTextSecondaryBrush}" VerticalAlignment="Center">
+                                    <Run TextDecorations="Underline">J</Run><Run>ump to Seq #:</Run>
+                                </TextBlock>
+                            </StackPanel>
+
+                            <TextBox x:Name="JumpSequenceTextBox"
+                                     Grid.Column="6"
+                                     Text="{Binding JumpSequenceInput, Mode=TwoWay}"
+                                     Watermark="e.g. 29235"
+                                     ToolTip.Tip="Absolute Service Bus Sequence Number to start peeking from (not a relative message offset). Press ⌘J / Alt+J to focus, Enter to jump."
+                                     Width="110"
+                                     FontSize="12"
+                                     Padding="8,5"
+                                     VerticalAlignment="Center"/>
+
+                            <Button Grid.Column="7"
+                                    Command="{Binding JumpToSequenceCommand}"
+                                    IsEnabled="{Binding CanJumpToSequence}"
+                                    ToolTip.Tip="Jump to sequence number (Enter in box)"
+                                    Padding="10,5"
+                                    Margin="6,0,0,0"
+                                    CornerRadius="6"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    VerticalAlignment="Center">
+                                <TextBlock Text="Go"/>
+                            </Button>
+
+                            <Button Grid.Column="8"
+                                    Command="{Binding ResetSequenceAnchorCommand}"
+                                    IsVisible="{Binding HasActiveSequenceAnchor}"
+                                    IsEnabled="{Binding CanJumpToSequence}"
+                                    ToolTip.Tip="Reset to start of dead-letter queue"
+                                    Padding="8,5"
+                                    Margin="6,0,0,0"
+                                    CornerRadius="5"
+                                    FontSize="11"
+                                    VerticalAlignment="Center">
+                                <TextBlock Text="Start"/>
+                            </Button>
                         </Grid>
 
-                        <TextBlock IsVisible="{Binding ScanStatusMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
-                                   Text="{Binding ScanStatusMessage}"
-                                   FontSize="11"
-                                   FontWeight="SemiBold"
-                                   Foreground="{DynamicResource ThemeAccentBrush}"
-                                   Margin="64,0,0,0"/>
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Grid.Column="0"
+                                       IsVisible="{Binding ScanStatusMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                       Text="{Binding ScanStatusMessage}"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource ThemeAccentBrush}"
+                                       Margin="96,0,0,0"/>
+                            <TextBlock Grid.Column="1"
+                                       IsVisible="{Binding LoadedSequenceRangeDisplay, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                       Text="{Binding LoadedSequenceRangeDisplay}"
+                                       FontSize="11"
+                                       Foreground="{DynamicResource ThemeTextMutedBrush}"/>
+                        </Grid>
                     </StackPanel>
                 </Border>
 
@@ -331,7 +391,7 @@
                         <!-- 1. Enqueued Time -->
                         <DataGridTextColumn Header="Time" 
                                             Binding="{Binding FormattedEnqueuedTime}" 
-                                            Width="145"/>
+                                            Width="168"/>
 
                         <!-- 2. Dead Letter Reason -->
                         <DataGridTemplateColumn Header="Dead Letter Reason" Width="195">
@@ -373,7 +433,7 @@
                         <!-- 6. Number of Tries -->
                         <DataGridTextColumn Header="Tries" 
                                             Binding="{Binding DeliveryCount}" 
-                                            Width="58"/>
+                                            Width="68"/>
 
                         <!-- 7. Message Payload Preview -->
                         <DataGridTextColumn Header="Message Payload Preview" 
@@ -508,7 +568,7 @@
                                                     <Border BorderBrush="{DynamicResource ThemeCardBorderBrush}"
                                                             BorderThickness="0,0,0,1"
                                                             Padding="8,5">
-                                                        <Grid ColumnDefinitions="145,145,75,*,Auto">
+                                                        <Grid ColumnDefinitions="168,145,75,*,Auto">
                                                             <TextBlock Grid.Column="0" Text="{Binding FormattedEnqueuedTime}" FontSize="11" VerticalAlignment="Center"/>
                                                             <TextBlock Grid.Column="1" Text="{Binding MessageId}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="6,0"/>
                                                             <TextBlock Grid.Column="2" Text="{Binding SequenceNumber, StringFormat='#{0}'}" FontSize="11" Foreground="{DynamicResource ThemeTextMutedBrush}" VerticalAlignment="Center"/>
@@ -626,7 +686,7 @@
                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                     <TextBlock Text="⌨️" FontSize="13" VerticalAlignment="Center"/>
                     <TextBlock Text="Shortcuts:" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource ThemeTextSecondaryBrush}" VerticalAlignment="Center"/>
-                    <TextBlock Text="⌘F / Alt+F: Filter  •  Alt+S: Scan +200  •  Alt+0..9: Reason  •  Alt+G: Group  •  ⌘→ / Alt+L: +50  •  ⇧⌘→ / Alt+M: +100  •  Enter: Details" 
+                    <TextBlock Text="⌘F/Alt+F: Filter  •  Alt+S: Scan +200  •  ⌘J/Alt+J: Jump Seq #  •  Alt+0..9: Reason  •  Alt+G: Group  •  ⌘→/Alt+L: +50  •  ⇧⌘→/Alt+M: +100" 
                                FontSize="11" 
                                Foreground="{DynamicResource ThemeTextMutedBrush}" 
                                VerticalAlignment="Center"/>

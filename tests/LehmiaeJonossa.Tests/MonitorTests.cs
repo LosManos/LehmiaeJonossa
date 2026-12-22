@@ -883,6 +883,224 @@ public class MonitorTests
     }
 
     [Fact]
+    public async Task MessageInspectorViewModel_JumpToSequence_Peeks_from_anchor_and_supports_LoadMore()
+    {
+        var service = new AzureServiceBusMonitorService();
+        service.SetDemoMode(true);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "orders-processing", Kind = EntityKind.Queue, DeadLetterMessageCount = 150 };
+
+        await vm.OpenForEntityAsync(metric);
+        Assert.Equal("Loaded range: Seq #500–#549", vm.LoadedSequenceRangeDisplay);
+        Assert.False(vm.HasActiveSequenceAnchor);
+
+        // Jump to seq 580 -> loads 580..629
+        vm.JumpSequenceInput = "580";
+        await vm.JumpToSequenceAsync();
+
+        Assert.True(vm.HasActiveSequenceAnchor);
+        Assert.Equal(580, vm.ActiveFromSequenceNumber);
+        Assert.Equal(50, vm.Messages.Count);
+        Assert.Equal(580, vm.Messages.First().SequenceNumber);
+        Assert.Equal(629, vm.Messages.Last().SequenceNumber);
+        Assert.StartsWith("From #580 • ", vm.LoadedSummaryDisplay);
+        Assert.Equal("Loaded range: Seq #580–#629", vm.LoadedSequenceRangeDisplay);
+
+        // Load +50 appends remaining 20 (630..649) and hits end of queue
+        await vm.LoadNextBatchAsync();
+        Assert.Equal(70, vm.Messages.Count);
+        Assert.Equal(649, vm.Messages.Last().SequenceNumber);
+        Assert.True(vm.IsEndReached);
+        Assert.Contains("From #580", vm.LoadedSummaryDisplay);
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_JumpToSequence_Accepts_hash_prefix_and_rejects_invalid_input()
+    {
+        var service = new AzureServiceBusMonitorService();
+        service.SetDemoMode(true);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "orders-processing", Kind = EntityKind.Queue, DeadLetterMessageCount = 150 };
+
+        await vm.OpenForEntityAsync(metric);
+
+        // Non-numeric input sets validation error without clearing loaded rows
+        vm.JumpSequenceInput = "not-a-number";
+        await vm.JumpToSequenceAsync();
+        Assert.False(string.IsNullOrEmpty(vm.ErrorMessage));
+        Assert.Equal(50, vm.Messages.Count);
+        Assert.Null(vm.ActiveFromSequenceNumber);
+
+        // Negative input also rejected safely
+        vm.JumpSequenceInput = "-5";
+        await vm.JumpToSequenceAsync();
+        Assert.False(string.IsNullOrEmpty(vm.ErrorMessage));
+        Assert.Equal(50, vm.Messages.Count);
+
+        // Leading '#' is accepted and normalized
+        vm.JumpSequenceInput = "#600";
+        await vm.JumpToSequenceAsync();
+        Assert.Null(vm.ErrorMessage);
+        Assert.Equal(600, vm.ActiveFromSequenceNumber);
+        Assert.Equal("600", vm.JumpSequenceInput);
+        Assert.Equal(600, vm.Messages.First().SequenceNumber);
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_JumpToSequence_Past_end_of_queue_and_reset_restores_start()
+    {
+        var service = new AzureServiceBusMonitorService();
+        service.SetDemoMode(true);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "orders-processing", Kind = EntityKind.Queue, DeadLetterMessageCount = 150 };
+
+        await vm.OpenForEntityAsync(metric);
+
+        // Jump past last sequence number (649)
+        vm.JumpSequenceInput = "99999";
+        await vm.JumpToSequenceAsync();
+        Assert.Empty(vm.Messages);
+        Assert.True(vm.IsEndReached);
+        Assert.True(vm.HasActiveSequenceAnchor);
+        Assert.Contains("From #99999", vm.LoadedSummaryDisplay);
+
+        // Reset via ResetSequenceAnchorAsync restores start of queue (seq 500)
+        await vm.ResetSequenceAnchorAsync();
+        Assert.False(vm.HasActiveSequenceAnchor);
+        Assert.Equal(string.Empty, vm.JumpSequenceInput);
+        Assert.Equal(50, vm.Messages.Count);
+        Assert.Equal(500, vm.Messages.First().SequenceNumber);
+
+        // Empty input + JumpToSequenceAsync also resets to start
+        vm.JumpSequenceInput = "620";
+        await vm.JumpToSequenceAsync();
+        Assert.Equal(620, vm.Messages.First().SequenceNumber);
+
+        vm.JumpSequenceInput = "   ";
+        await vm.JumpToSequenceAsync();
+        Assert.Null(vm.ActiveFromSequenceNumber);
+        Assert.Equal(500, vm.Messages.First().SequenceNumber);
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_JumpToSequence_Allows_continuing_past_MaxLoadedMessages_ceiling()
+    {
+        var service = new AzureServiceBusMonitorService();
+        service.SetDemoMode(true);
+        var vm = new MessageInspectorViewModel(service) { MaxLoadedMessages = 60 };
+        var metric = new ServiceBusEntityMetric { Name = "orders-processing", Kind = EntityKind.Queue, DeadLetterMessageCount = 150 };
+
+        await vm.OpenForEntityAsync(metric);
+        await vm.LoadNextBatchAsync();
+        Assert.Equal(60, vm.Messages.Count);
+        Assert.True(vm.IsCapReached);
+        Assert.False(vm.CanLoadMore);
+        Assert.Equal(559, vm.Messages.Last().SequenceNumber);
+
+        // Jumping to seq 560 resets the 60-message window cleanly at 560
+        vm.JumpSequenceInput = "560";
+        await vm.JumpToSequenceAsync();
+        Assert.Equal(50, vm.Messages.Count);
+        Assert.Equal(560, vm.Messages.First().SequenceNumber);
+        Assert.False(vm.IsCapReached);
+        Assert.True(vm.CanLoadMore);
+    }
+
+    private sealed class StatefulCursorMonitorService : IServiceBusMonitorService
+    {
+        private readonly List<DeadLetterMessageDetail> _messages;
+        public int SessionsCreated { get; private set; }
+        public int SessionsDisposed { get; private set; }
+
+        public bool IsConnected => true;
+        public string? CurrentNamespace => "sb-test.servicebus.windows.net";
+        public string AuthStatusMessage => "Connected";
+        public string? CurrentAccountIdentity => "Test";
+        public bool IsDemoMode => false;
+
+        public StatefulCursorMonitorService(long firstSequence, int totalMessages)
+        {
+            var now = DateTimeOffset.UtcNow;
+            _messages = Enumerable.Range(0, totalMessages).Select(i => new DeadLetterMessageDetail
+            {
+                MessageId = $"msg-{i}",
+                SequenceNumber = firstSequence + i,
+                EnqueuedTime = now.AddMinutes(-totalMessages + i),
+                DeliveryCount = 1,
+                DeadLetterReason = "InvalidOrderData",
+                BodyRaw = $"{{\"index\":{i}}}"
+            }).ToList();
+        }
+
+        public Task ConnectAsync(string namespaceOrEndpoint, AuthMode authMode, string? clientId = null, CancellationToken ct = default) => Task.CompletedTask;
+        public Task<IReadOnlyList<ServiceBusEntityMetric>> GetEntityMetricsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<ServiceBusEntityMetric>>(Array.Empty<ServiceBusEntityMetric>());
+        public Task<IReadOnlyList<string>> DiscoverNamespacesAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<string>>(Array.Empty<string>());
+        public void SetDemoMode(bool enabled) { }
+        public Task<IReadOnlyList<DeadLetterMessageDetail>> PeekDeadLetterMessagesAsync(string entityName, string? subscriptionName = null, long? fromSequenceNumber = null, int maxMessages = 20, CancellationToken ct = default)
+            => CreateDeadLetterPeekSession(entityName, subscriptionName).PeekNextAsync(fromSequenceNumber, maxMessages, ct);
+
+        public IDeadLetterPeekSession CreateDeadLetterPeekSession(string entityName, string? subscriptionName = null)
+        {
+            SessionsCreated++;
+            return new StatefulCursorSession(this);
+        }
+
+        /// <summary>
+        /// Simulates Azure.Messaging.ServiceBus.ServiceBusReceiver behavior where passing
+        /// fromSequenceNumber: null continues from (LastPeekedSequenceNumber + 1).
+        /// </summary>
+        private sealed class StatefulCursorSession : IDeadLetterPeekSession
+        {
+            private readonly StatefulCursorMonitorService _owner;
+            private long _lastPeekedSequenceNumber = 0;
+
+            public StatefulCursorSession(StatefulCursorMonitorService owner) => _owner = owner;
+
+            public Task<IReadOnlyList<DeadLetterMessageDetail>> PeekNextAsync(
+                long? fromSequenceNumber = null,
+                int maxMessages = 50,
+                CancellationToken ct = default)
+            {
+                long startSeq = fromSequenceNumber ?? (_lastPeekedSequenceNumber + 1);
+                var slice = _owner._messages
+                    .Where(m => m.SequenceNumber >= startSeq)
+                    .Take(maxMessages)
+                    .ToList();
+
+                if (slice.Count > 0)
+                {
+                    _lastPeekedSequenceNumber = slice.Last().SequenceNumber;
+                }
+
+                return Task.FromResult<IReadOnlyList<DeadLetterMessageDetail>>(slice);
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                _owner.SessionsDisposed++;
+                return ValueTask.CompletedTask;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_ResetSequenceAnchor_Returns_to_first_message_even_with_stateful_receiver_cursor()
+    {
+        var service = new StatefulCursorMonitorService(firstSequence: 26587, totalMessages: 120);
+        var vm = new MessageInspectorViewModel(service) { BatchSize = 50 };
+        var metric = new ServiceBusEntityMetric { Name = "orders-dlq", Kind = EntityKind.Queue, DeadLetterMessageCount = 120 };
+
+        await vm.OpenForEntityAsync(metric);
+        Assert.Equal(26587, vm.Messages.First().SequenceNumber);
+
+        // Resetting must recreate the session and return to 26587 (not advance to 26637)
+        await vm.ResetSequenceAnchorAsync();
+        Assert.Equal(26587, vm.Messages.First().SequenceNumber);
+        Assert.Equal(2, service.SessionsCreated);
+        Assert.Equal(1, service.SessionsDisposed);
+    }
+
+    [Fact]
     public async Task MessageInspectorViewModel_OpenDetail_SelectsFirstMessageAndRaisesEvent()
     {
         var service = new AzureServiceBusMonitorService();
