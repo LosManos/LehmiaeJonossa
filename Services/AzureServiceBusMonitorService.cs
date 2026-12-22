@@ -455,7 +455,15 @@ public class AzureServiceBusMonitorService : IServiceBusMonitorService, IAsyncDi
         for (int i = 0; i < totalDemoMessages; i++)
         {
             var seq = 500 + i;
-            var reasonInfo = reasons[i % reasons.Length];
+            // Realistic triage skew: dominant failure pattern + smaller secondary buckets
+            int reasonIndex = (i % 20) switch
+            {
+                < 12 => 0, // 60% MaxDeliveryCountExceeded
+                < 16 => 1, // 20% SchemaValidationFailed
+                < 19 => 2, // 15% HeaderValidationFailed
+                _ => 3     // 5% PaymentGatewayDeclined
+            };
+            var reasonInfo = reasons[reasonIndex];
             var orderId = $"ORD-98{200 + i}-{(char)('A' + (i % 26))}";
             allMessages.Add(new DeadLetterMessageDetail
             {

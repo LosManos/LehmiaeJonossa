@@ -552,6 +552,163 @@ public class MonitorTests
     }
 
     [Fact]
+    public async Task MessageInspectorViewModel_ReasonSummaries_Orders_by_count_descending_with_All_chip_first()
+    {
+        var service = new AzureServiceBusMonitorService();
+        service.SetDemoMode(true);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "orders-processing", Kind = EntityKind.Queue, DeadLetterMessageCount = 150 };
+
+        await vm.OpenForEntityAsync(metric);
+        await vm.LoadHundredAsync();
+
+        Assert.True(vm.HasReasonSummaries);
+        Assert.True(vm.ReasonSummaries.Count > 2);
+
+        // First chip is always "All" with shortcut 0
+        var allChip = vm.ReasonSummaries[0];
+        Assert.Null(allChip.ReasonKey);
+        Assert.Equal("All", allChip.Label);
+        Assert.Equal(150, allChip.Count);
+        Assert.Equal(0, allChip.ShortcutNumber);
+        Assert.True(allChip.IsSelected);
+
+        // Remaining chips are ordered by count descending and sum to total loaded
+        var reasonChips = vm.ReasonSummaries.Skip(1).ToList();
+        Assert.Equal(150, reasonChips.Sum(c => c.Count));
+        for (int i = 1; i < reasonChips.Count; i++)
+        {
+            Assert.True(reasonChips[i - 1].Count >= reasonChips[i].Count);
+        }
+        Assert.Equal("MaxDeliveryCountExceeded", reasonChips[0].Label);
+        Assert.Equal(1, reasonChips[0].ShortcutNumber);
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_SelectReasonFilter_Filters_messages_and_toggles_back_to_All()
+    {
+        var service = new AzureServiceBusMonitorService();
+        service.SetDemoMode(true);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "orders-processing", Kind = EntityKind.Queue, DeadLetterMessageCount = 150 };
+
+        await vm.OpenForEntityAsync(metric);
+        await vm.LoadHundredAsync();
+
+        var targetChip = vm.ReasonSummaries.First(c => c.ReasonKey == "SchemaValidationFailed");
+        vm.SelectReasonFilter(targetChip.ReasonKey);
+
+        Assert.Equal("SchemaValidationFailed", vm.SelectedReasonFilter);
+        Assert.True(vm.HasActiveReasonFilter);
+        Assert.Equal(targetChip.Count, vm.FilteredMessages.Count);
+        Assert.All(vm.FilteredMessages, m => Assert.Equal("SchemaValidationFailed", m.FormattedDeadLetterReason));
+        Assert.Contains($"Showing {targetChip.Count}", vm.LoadedSummaryDisplay);
+
+        // OpenDetail passes the filtered list when a reason filter is active
+        IReadOnlyList<DeadLetterMessageDetail>? detailList = null;
+        vm.OpenMessageDetailRequested += (_, list, _) => detailList = list;
+        vm.OpenDetail(null);
+        Assert.NotNull(detailList);
+        Assert.Equal(targetChip.Count, detailList!.Count);
+
+        // Clicking the active reason chip again toggles back to All
+        vm.SelectReasonFilter(targetChip.ReasonKey);
+        Assert.Null(vm.SelectedReasonFilter);
+        Assert.Equal(150, vm.FilteredMessages.Count);
+
+        // Keyboard shortcut Alt+1 selects top reason; Alt+0 resets to All
+        Assert.True(vm.SelectReasonFilterByShortcut(1));
+        Assert.Equal(vm.ReasonSummaries[1].ReasonKey, vm.SelectedReasonFilter);
+        Assert.True(vm.SelectReasonFilterByShortcut(0));
+        Assert.Null(vm.SelectedReasonFilter);
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_ReasonGroups_Groups_by_reason_and_preserves_expansion_on_LoadMore()
+    {
+        var service = new AzureServiceBusMonitorService();
+        service.SetDemoMode(true);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "orders-processing", Kind = EntityKind.Queue, DeadLetterMessageCount = 150 };
+
+        await vm.OpenForEntityAsync(metric);
+        vm.ToggleGroupByReason();
+
+        Assert.True(vm.IsGroupedByReason);
+        Assert.False(vm.IsFlatView);
+        Assert.NotEmpty(vm.ReasonGroups);
+
+        var topGroup = vm.ReasonGroups[0];
+        Assert.False(topGroup.IsExpanded);
+        vm.ToggleGroupExpanded(topGroup);
+        Assert.True(topGroup.IsExpanded);
+
+        // Loading +100 more messages rebuilds group counts while keeping the expanded group open
+        await vm.LoadHundredAsync();
+        var updatedTopGroup = vm.ReasonGroups.First(g => g.Reason == topGroup.Reason);
+        Assert.True(updatedTopGroup.IsExpanded);
+        Assert.Equal(150, vm.ReasonGroups.Sum(g => g.Count));
+        Assert.InRange(vm.ReasonGroups.Sum(g => g.ShareOfLoaded), 0.99, 1.01);
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_FilterToReasonAndShowList_Switches_to_flat_view_filtered_to_reason()
+    {
+        var service = new AzureServiceBusMonitorService();
+        service.SetDemoMode(true);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "orders-processing", Kind = EntityKind.Queue, DeadLetterMessageCount = 150 };
+
+        await vm.OpenForEntityAsync(metric);
+        vm.ToggleGroupByReason();
+        Assert.True(vm.IsGroupedByReason);
+
+        vm.FilterToReasonAndShowList("HeaderValidationFailed");
+
+        Assert.False(vm.IsGroupedByReason);
+        Assert.True(vm.IsFlatView);
+        Assert.Equal("HeaderValidationFailed", vm.SelectedReasonFilter);
+        Assert.NotEmpty(vm.FilteredMessages);
+        Assert.All(vm.FilteredMessages, m => Assert.Equal("HeaderValidationFailed", m.FormattedDeadLetterReason));
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_ShowKeyboardHints_Controls_chip_shortcut_badge_visibility()
+    {
+        var service = new AzureServiceBusMonitorService();
+        service.SetDemoMode(true);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "orders-processing", Kind = EntityKind.Queue, DeadLetterMessageCount = 150 };
+
+        await vm.OpenForEntityAsync(metric);
+        Assert.All(vm.ReasonSummaries.Where(s => s.HasShortcutBadge), s => Assert.True(s.IsShortcutBadgeVisible));
+
+        vm.ShowKeyboardHints = false;
+        Assert.All(vm.ReasonSummaries, s => Assert.False(s.IsShortcutBadgeVisible));
+
+        vm.ShowKeyboardHints = true;
+        Assert.All(vm.ReasonSummaries.Where(s => s.HasShortcutBadge), s => Assert.True(s.IsShortcutBadgeVisible));
+    }
+
+    [Fact]
+    public void DeadLetterMessageDetail_FormattedReason_and_Subject_Handle_null_or_whitespace()
+    {
+        var detail = new DeadLetterMessageDetail
+        {
+            MessageId = "msg-empty-fields",
+            SequenceNumber = 1,
+            EnqueuedTime = DateTimeOffset.UtcNow,
+            DeliveryCount = 1,
+            DeadLetterReason = "   ",
+            Subject = null,
+            BodyRaw = "{}"
+        };
+
+        Assert.Equal("(No Reason)", detail.FormattedDeadLetterReason);
+        Assert.Equal("—", detail.FormattedSubject);
+    }
+
+    [Fact]
     public async Task MessageInspectorViewModel_OpenDetail_SelectsFirstMessageAndRaisesEvent()
     {
         var service = new AzureServiceBusMonitorService();

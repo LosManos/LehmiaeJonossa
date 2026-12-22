@@ -20,6 +20,14 @@ public class DeadLetterMessageDetail
 
     public string FormattedEnqueuedTime => EnqueuedTime.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
 
+    public string FormattedDeadLetterReason => string.IsNullOrWhiteSpace(DeadLetterReason)
+        ? "(No Reason)"
+        : DeadLetterReason.Trim();
+
+    public string FormattedSubject => string.IsNullOrWhiteSpace(Subject)
+        ? "—"
+        : Subject;
+
     public string BodyPreview
     {
         get
