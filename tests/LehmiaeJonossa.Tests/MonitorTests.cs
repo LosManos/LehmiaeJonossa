@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
 using LehmiaeJonossa.Models;
@@ -281,6 +283,130 @@ public class MonitorTests
         await vm.PreviousPageAsync();
         Assert.Equal(2, vm.CurrentPage);
         Assert.Equal(10, vm.Messages.Count);
+    }
+
+    private sealed class ShortBatchMonitorService : IServiceBusMonitorService
+    {
+        private readonly List<DeadLetterMessageDetail> _messages;
+        private readonly int _maxPerBrokerCall;
+
+        public int PeekCallCount { get; private set; }
+        public bool IsConnected => true;
+        public string? CurrentNamespace => "sb-test.servicebus.windows.net";
+        public string AuthStatusMessage => "Connected";
+        public string? CurrentAccountIdentity => "Test";
+        public bool IsDemoMode => false;
+
+        public ShortBatchMonitorService(int totalMessages, int maxPerBrokerCall)
+        {
+            _maxPerBrokerCall = maxPerBrokerCall;
+            var now = DateTimeOffset.UtcNow;
+            _messages = Enumerable.Range(1, totalMessages).Select(i => new DeadLetterMessageDetail
+            {
+                MessageId = $"msg-{i}",
+                SequenceNumber = 1000 + i,
+                EnqueuedTime = now.AddMinutes(-totalMessages + i),
+                DeliveryCount = 1,
+                DeadLetterReason = "TestReason",
+                BodyRaw = $"{{\"index\":{i}}}"
+            }).ToList();
+        }
+
+        public Task ConnectAsync(string namespaceOrEndpoint, AuthMode authMode, string? clientId = null, CancellationToken ct = default) => Task.CompletedTask;
+        public Task<IReadOnlyList<ServiceBusEntityMetric>> GetEntityMetricsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<ServiceBusEntityMetric>>(Array.Empty<ServiceBusEntityMetric>());
+        public Task<IReadOnlyList<string>> DiscoverNamespacesAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<string>>(Array.Empty<string>());
+        public void SetDemoMode(bool enabled) { }
+
+        public Task<IReadOnlyList<DeadLetterMessageDetail>> PeekDeadLetterMessagesAsync(
+            string entityName,
+            string? subscriptionName = null,
+            long? fromSequenceNumber = null,
+            int maxMessages = 20,
+            CancellationToken ct = default)
+        {
+            PeekCallCount++;
+            var effectiveMax = Math.Min(maxMessages, _maxPerBrokerCall);
+            var query = _messages.AsEnumerable();
+            if (fromSequenceNumber.HasValue)
+            {
+                query = query.Where(m => m.SequenceNumber >= fromSequenceNumber.Value);
+            }
+            IReadOnlyList<DeadLetterMessageDetail> result = query.Take(effectiveMax).ToList();
+            return Task.FromResult(result);
+        }
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_ShortBrokerBatch_Fills_page_and_keeps_HasNextPage_true()
+    {
+        // Broker returns at most 4 messages per call even when 10 are requested
+        var service = new ShortBatchMonitorService(totalMessages: 25, maxPerBrokerCall: 4);
+        var vm = new MessageInspectorViewModel(service) { PageSize = 10 };
+        var metric = new ServiceBusEntityMetric { Name = "large-payload-queue", Kind = EntityKind.Queue, DeadLetterMessageCount = 25 };
+
+        await vm.OpenForEntityAsync(metric);
+
+        Assert.Equal(1, vm.CurrentPage);
+        Assert.Equal(10, vm.Messages.Count);
+        Assert.Equal(1001, vm.Messages.First().SequenceNumber);
+        Assert.Equal(1010, vm.Messages.Last().SequenceNumber);
+        Assert.True(vm.HasNextPage);
+
+        await vm.NextPageAsync();
+        Assert.Equal(2, vm.CurrentPage);
+        Assert.Equal(10, vm.Messages.Count);
+        Assert.Equal(1011, vm.Messages.First().SequenceNumber);
+        Assert.Equal(1020, vm.Messages.Last().SequenceNumber);
+        Assert.True(vm.HasNextPage);
+
+        await vm.NextPageAsync();
+        Assert.Equal(3, vm.CurrentPage);
+        Assert.Equal(5, vm.Messages.Count);
+        Assert.Equal(1021, vm.Messages.First().SequenceNumber);
+        Assert.Equal(1025, vm.Messages.Last().SequenceNumber);
+        Assert.False(vm.HasNextPage);
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_ShortBrokerBatch_Caps_calls_per_page_without_disabling_HasNextPage()
+    {
+        // Broker returns only 2 messages per call; MaxPeekCallsPerPage (5) yields 10 (< PageSize 20),
+        // yet HasNextPage must remain true because the broker never returned an empty batch.
+        var service = new ShortBatchMonitorService(totalMessages: 30, maxPerBrokerCall: 2);
+        var vm = new MessageInspectorViewModel(service) { PageSize = 20 };
+        var metric = new ServiceBusEntityMetric { Name = "huge-payload-queue", Kind = EntityKind.Queue, DeadLetterMessageCount = 30 };
+
+        await vm.OpenForEntityAsync(metric);
+
+        Assert.Equal(MessageInspectorViewModel.MaxPeekCallsPerPage, service.PeekCallCount);
+        Assert.Equal(10, vm.Messages.Count);
+        Assert.True(vm.HasNextPage);
+
+        await vm.NextPageAsync();
+        Assert.Equal(2, vm.CurrentPage);
+        Assert.Equal(10, vm.Messages.Count);
+        Assert.Equal(1011, vm.Messages.First().SequenceNumber);
+        Assert.True(vm.HasNextPage);
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_ExactPageBoundary_NextPage_stays_on_current_page_and_disables_HasNextPage()
+    {
+        var service = new ShortBatchMonitorService(totalMessages: 10, maxPerBrokerCall: 10);
+        var vm = new MessageInspectorViewModel(service) { PageSize = 10 };
+        var metric = new ServiceBusEntityMetric { Name = "exact-queue", Kind = EntityKind.Queue, DeadLetterMessageCount = 10 };
+
+        await vm.OpenForEntityAsync(metric);
+
+        Assert.Equal(1, vm.CurrentPage);
+        Assert.Equal(10, vm.Messages.Count);
+        Assert.True(vm.HasNextPage);
+
+        // Next page peeks 0 messages -> stays on Page 1 with messages preserved, disables Next
+        await vm.NextPageAsync();
+        Assert.Equal(1, vm.CurrentPage);
+        Assert.Equal(10, vm.Messages.Count);
+        Assert.False(vm.HasNextPage);
     }
 
     [Fact]
