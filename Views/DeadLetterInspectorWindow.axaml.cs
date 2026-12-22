@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Specialized;
 using System.Linq;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -29,6 +30,7 @@ public partial class DeadLetterInspectorWindow : Window
             vm.CloseRequested += OnCloseRequested;
             vm.OpenMessageDetailRequested += OnOpenMessageDetailRequested;
             vm.PropertyChanged += OnViewModelPropertyChanged;
+            vm.Messages.CollectionChanged += OnMessagesCollectionChanged;
 
             SyncSelection();
         }
@@ -47,11 +49,22 @@ public partial class DeadLetterInspectorWindow : Window
             vm.CloseRequested -= OnCloseRequested;
             vm.OpenMessageDetailRequested -= OnOpenMessageDetailRequested;
             vm.PropertyChanged -= OnViewModelPropertyChanged;
+            vm.Messages.CollectionChanged -= OnMessagesCollectionChanged;
+            vm.CancelLoad();
+            _ = vm.DisposeSessionAsync();
         }
 
         _activeDetailWindow?.Close();
         _activeDetailWindow = null;
         base.OnClosed(e);
+    }
+
+    private void OnMessagesCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (_activeDetailWindow?.DataContext is MessageDetailViewModel detailVm)
+        {
+            detailVm.NotifyMessagesUpdated();
+        }
     }
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -99,6 +112,7 @@ public partial class DeadLetterInspectorWindow : Window
 
         bool isCmdOrCtrl = e.KeyModifiers.HasFlag(KeyModifiers.Meta) || e.KeyModifiers.HasFlag(KeyModifiers.Control);
         bool isAlt = e.KeyModifiers.HasFlag(KeyModifiers.Alt);
+        bool isShift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
 
         // 1. Refresh / Reset: F5, Cmd+R, Ctrl+R, Alt+R
         if (e.Key == Key.F5 || (isCmdOrCtrl && e.Key == Key.R) || (isAlt && e.Key == Key.R))
@@ -111,32 +125,54 @@ public partial class DeadLetterInspectorWindow : Window
             }
         }
 
-        // 2. Escape or Alt+C: Close
-        if (e.Key == Key.Escape || (isAlt && e.Key == Key.C))
+        // 2. Escape: Cancel active load if loading, otherwise Close; Alt+C always closes
+        if (e.Key == Key.Escape)
+        {
+            if (vm.IsLoading)
+            {
+                vm.CancelLoad();
+            }
+            else
+            {
+                Close();
+            }
+            e.Handled = true;
+            return;
+        }
+
+        if (isAlt && e.Key == Key.C)
         {
             Close();
             e.Handled = true;
             return;
         }
 
-        // 3. Page Navigation: Cmd+Left (Prev Page) / Cmd+Right (Next Page), Alt+P / Alt+N
-        // Previous Page: Cmd+Left or Alt+P
-        if ((isCmdOrCtrl && e.Key == Key.Left) || (isAlt && e.Key == Key.P))
+        // 3. Cancel active load: Alt+X
+        if (isAlt && e.Key == Key.X && vm.CanCancelLoad)
         {
-            if (vm.HasPreviousPage && vm.PreviousPageCommand.CanExecute(null))
+            vm.CancelLoad();
+            e.Handled = true;
+            return;
+        }
+
+        // 4. Bounded Batch Loading:
+        // Load +50: Cmd+Right / Ctrl+Right or Alt+L
+        if ((isCmdOrCtrl && !isShift && e.Key == Key.Right) || (isAlt && e.Key == Key.L))
+        {
+            if (vm.CanLoadMore && vm.LoadNextBatchCommand.CanExecute(null))
             {
-                vm.PreviousPageCommand.Execute(null);
+                vm.LoadNextBatchCommand.Execute(null);
                 e.Handled = true;
                 return;
             }
         }
 
-        // Next Page: Cmd+Right or Alt+N
-        if ((isCmdOrCtrl && e.Key == Key.Right) || (isAlt && e.Key == Key.N))
+        // Load +100: Shift+Cmd+Right / Shift+Ctrl+Right or Alt+M
+        if ((isCmdOrCtrl && isShift && e.Key == Key.Right) || (isAlt && e.Key == Key.M))
         {
-            if (vm.HasNextPage && vm.NextPageCommand.CanExecute(null))
+            if (vm.CanLoadMore && vm.LoadHundredCommand.CanExecute(null))
             {
-                vm.NextPageCommand.Execute(null);
+                vm.LoadHundredCommand.Execute(null);
                 e.Handled = true;
                 return;
             }
@@ -191,7 +227,7 @@ public partial class DeadLetterInspectorWindow : Window
             vm.SelectedMessage = target;
             MessagesGrid.SelectedItem = target;
             var index = vm.Messages.IndexOf(target);
-            OpenDetailWindow(vm.Messages.ToList(), index >= 0 ? index : 0);
+            OpenDetailWindow(vm.Messages, index >= 0 ? index : 0);
         }
     }
 
@@ -212,7 +248,7 @@ public partial class DeadLetterInspectorWindow : Window
             vm.SelectedMessage = msg;
             MessagesGrid.SelectedItem = msg;
             var index = vm.Messages.IndexOf(msg);
-            OpenDetailWindow(vm.Messages.ToList(), index >= 0 ? index : 0);
+            OpenDetailWindow(vm.Messages, index >= 0 ? index : 0);
         }
         else
         {

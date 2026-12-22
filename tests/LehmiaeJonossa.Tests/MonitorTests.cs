@@ -241,65 +241,69 @@ public class MonitorTests
     }
 
     [Fact]
-    public async Task MessageInspectorViewModel_Paging_IncrementsAndDecrementsPages()
+    public async Task MessageInspectorViewModel_AccumulatingLoad_Appends_batches_and_preserves_selection()
     {
         var service = new AzureServiceBusMonitorService();
         service.SetDemoMode(true);
 
-        var vm = new MessageInspectorViewModel(service)
-        {
-            PageSize = 10
-        };
+        var vm = new MessageInspectorViewModel(service);
 
         var metric = new ServiceBusEntityMetric
         {
             Name = "orders-processing",
             Kind = EntityKind.Queue,
-            DeadLetterMessageCount = 28
+            DeadLetterMessageCount = 150
         };
 
         await vm.OpenForEntityAsync(metric);
 
-        Assert.Equal(1, vm.CurrentPage);
-        Assert.Equal(10, vm.Messages.Count);
-        Assert.False(vm.HasPreviousPage);
-        Assert.True(vm.HasNextPage);
+        Assert.Equal(50, vm.Messages.Count);
+        Assert.True(vm.CanLoadMore);
+        Assert.False(vm.IsEndReached);
+        Assert.Contains("50", vm.LoadedSummaryDisplay);
 
-        // Advance to page 2
-        await vm.NextPageAsync();
-        Assert.Equal(2, vm.CurrentPage);
-        Assert.Equal(10, vm.Messages.Count);
-        Assert.True(vm.HasPreviousPage);
-        Assert.True(vm.HasNextPage);
+        // Remember user selection across append
+        var pinnedSelection = vm.Messages[10];
+        vm.SelectedMessage = pinnedSelection;
 
-        // Advance to page 3 (remaining 8 messages)
-        await vm.NextPageAsync();
-        Assert.Equal(3, vm.CurrentPage);
-        Assert.Equal(8, vm.Messages.Count);
-        Assert.True(vm.HasPreviousPage);
-        Assert.False(vm.HasNextPage); // No more full pages
+        // Load +100 appends cleanly to reach all 150 demo messages
+        await vm.LoadHundredAsync();
+        Assert.Equal(150, vm.Messages.Count);
+        Assert.Equal(150, vm.Messages.Select(m => m.SequenceNumber).Distinct().Count());
+        Assert.Equal(pinnedSelection, vm.SelectedMessage);
 
-        // Go back to page 2
-        await vm.PreviousPageAsync();
-        Assert.Equal(2, vm.CurrentPage);
-        Assert.Equal(10, vm.Messages.Count);
+        // Next load detects the true end of queue without clearing loaded rows
+        await vm.LoadNextBatchAsync();
+        Assert.Equal(150, vm.Messages.Count);
+        Assert.True(vm.IsEndReached);
+        Assert.False(vm.CanLoadMore);
+        Assert.Contains("end of queue", vm.LoadedSummaryDisplay);
     }
 
-    private sealed class ShortBatchMonitorService : IServiceBusMonitorService
+    private sealed class MockPeekMonitorService : IServiceBusMonitorService
     {
         private readonly List<DeadLetterMessageDetail> _messages;
         private readonly int _maxPerBrokerCall;
+        private readonly Func<int, CancellationToken, Task>? _beforePeekAsync;
 
         public int PeekCallCount { get; private set; }
+        public int SessionsCreated { get; private set; }
+        public int SessionsDisposed { get; private set; }
+        public List<int> RequestedBatchSizes { get; } = new();
+
         public bool IsConnected => true;
         public string? CurrentNamespace => "sb-test.servicebus.windows.net";
         public string AuthStatusMessage => "Connected";
         public string? CurrentAccountIdentity => "Test";
         public bool IsDemoMode => false;
 
-        public ShortBatchMonitorService(int totalMessages, int maxPerBrokerCall)
+        public MockPeekMonitorService(
+            int totalMessages,
+            int maxPerBrokerCall,
+            Func<int, CancellationToken, Task>? beforePeekAsync = null)
         {
             _maxPerBrokerCall = maxPerBrokerCall;
+            _beforePeekAsync = beforePeekAsync;
             var now = DateTimeOffset.UtcNow;
             _messages = Enumerable.Range(1, totalMessages).Select(i => new DeadLetterMessageDetail
             {
@@ -324,89 +328,227 @@ public class MonitorTests
             int maxMessages = 20,
             CancellationToken ct = default)
         {
+            return PeekInternalAsync(fromSequenceNumber, maxMessages, ct);
+        }
+
+        public IDeadLetterPeekSession CreateDeadLetterPeekSession(string entityName, string? subscriptionName = null)
+        {
+            SessionsCreated++;
+            return new MockPeekSession(this);
+        }
+
+        private async Task<IReadOnlyList<DeadLetterMessageDetail>> PeekInternalAsync(
+            long? fromSequenceNumber,
+            int maxMessages,
+            CancellationToken ct)
+        {
             PeekCallCount++;
+            RequestedBatchSizes.Add(maxMessages);
+
+            if (_beforePeekAsync != null)
+            {
+                await _beforePeekAsync(PeekCallCount, ct);
+            }
+
+            ct.ThrowIfCancellationRequested();
+
             var effectiveMax = Math.Min(maxMessages, _maxPerBrokerCall);
             var query = _messages.AsEnumerable();
             if (fromSequenceNumber.HasValue)
             {
                 query = query.Where(m => m.SequenceNumber >= fromSequenceNumber.Value);
             }
-            IReadOnlyList<DeadLetterMessageDetail> result = query.Take(effectiveMax).ToList();
-            return Task.FromResult(result);
+            return query.Take(effectiveMax).ToList();
+        }
+
+        private sealed class MockPeekSession : IDeadLetterPeekSession
+        {
+            private readonly MockPeekMonitorService _owner;
+            private bool _disposed;
+
+            public MockPeekSession(MockPeekMonitorService owner) => _owner = owner;
+
+            public Task<IReadOnlyList<DeadLetterMessageDetail>> PeekNextAsync(
+                long? fromSequenceNumber = null,
+                int maxMessages = 50,
+                CancellationToken ct = default)
+            {
+                return _owner.PeekInternalAsync(fromSequenceNumber, maxMessages, ct);
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                if (!_disposed)
+                {
+                    _disposed = true;
+                    _owner.SessionsDisposed++;
+                }
+                return ValueTask.CompletedTask;
+            }
         }
     }
 
     [Fact]
-    public async Task MessageInspectorViewModel_ShortBrokerBatch_Fills_page_and_keeps_HasNextPage_true()
+    public async Task MessageInspectorViewModel_LoadHundred_Caps_each_broker_call_at_50_messages_and_reuses_session()
+    {
+        var service = new MockPeekMonitorService(totalMessages: 200, maxPerBrokerCall: 50);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "orders-dlq", Kind = EntityKind.Queue, DeadLetterMessageCount = 200 };
+
+        await vm.OpenForEntityAsync(metric);
+        await vm.LoadHundredAsync();
+
+        Assert.Equal(150, vm.Messages.Count);
+        Assert.Equal(1, service.SessionsCreated);
+        Assert.Equal(0, service.SessionsDisposed);
+        Assert.All(service.RequestedBatchSizes, size => Assert.InRange(size, 1, AzureServiceBusMonitorService.MaxMessagesPerPeekCall));
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_ShortBrokerBatch_Fills_batch_and_keeps_HasMoreMessages_true()
     {
         // Broker returns at most 4 messages per call even when 10 are requested
-        var service = new ShortBatchMonitorService(totalMessages: 25, maxPerBrokerCall: 4);
-        var vm = new MessageInspectorViewModel(service) { PageSize = 10 };
+        var service = new MockPeekMonitorService(totalMessages: 25, maxPerBrokerCall: 4);
+        var vm = new MessageInspectorViewModel(service) { BatchSize = 10 };
         var metric = new ServiceBusEntityMetric { Name = "large-payload-queue", Kind = EntityKind.Queue, DeadLetterMessageCount = 25 };
 
         await vm.OpenForEntityAsync(metric);
 
-        Assert.Equal(1, vm.CurrentPage);
         Assert.Equal(10, vm.Messages.Count);
         Assert.Equal(1001, vm.Messages.First().SequenceNumber);
         Assert.Equal(1010, vm.Messages.Last().SequenceNumber);
-        Assert.True(vm.HasNextPage);
+        Assert.True(vm.HasMoreMessages);
 
-        await vm.NextPageAsync();
-        Assert.Equal(2, vm.CurrentPage);
-        Assert.Equal(10, vm.Messages.Count);
-        Assert.Equal(1011, vm.Messages.First().SequenceNumber);
+        await vm.LoadNextBatchAsync();
+        Assert.Equal(20, vm.Messages.Count);
         Assert.Equal(1020, vm.Messages.Last().SequenceNumber);
-        Assert.True(vm.HasNextPage);
+        Assert.True(vm.HasMoreMessages);
 
-        await vm.NextPageAsync();
-        Assert.Equal(3, vm.CurrentPage);
-        Assert.Equal(5, vm.Messages.Count);
-        Assert.Equal(1021, vm.Messages.First().SequenceNumber);
+        await vm.LoadNextBatchAsync();
+        Assert.Equal(25, vm.Messages.Count);
         Assert.Equal(1025, vm.Messages.Last().SequenceNumber);
-        Assert.False(vm.HasNextPage);
+        Assert.True(vm.IsEndReached);
+        Assert.False(vm.HasMoreMessages);
     }
 
     [Fact]
-    public async Task MessageInspectorViewModel_ShortBrokerBatch_Caps_calls_per_page_without_disabling_HasNextPage()
+    public async Task MessageInspectorViewModel_ShortBrokerBatch_Caps_calls_per_batch_without_disabling_HasMoreMessages()
     {
-        // Broker returns only 2 messages per call; MaxPeekCallsPerPage (5) yields 10 (< PageSize 20),
-        // yet HasNextPage must remain true because the broker never returned an empty batch.
-        var service = new ShortBatchMonitorService(totalMessages: 30, maxPerBrokerCall: 2);
-        var vm = new MessageInspectorViewModel(service) { PageSize = 20 };
+        // Broker returns only 2 messages per call; MaxCallsPerSingleBatch (5) yields 10 (< BatchSize 20),
+        // yet HasMoreMessages must remain true because the broker never returned an empty batch.
+        var service = new MockPeekMonitorService(totalMessages: 30, maxPerBrokerCall: 2);
+        var vm = new MessageInspectorViewModel(service) { BatchSize = 20 };
         var metric = new ServiceBusEntityMetric { Name = "huge-payload-queue", Kind = EntityKind.Queue, DeadLetterMessageCount = 30 };
 
         await vm.OpenForEntityAsync(metric);
 
-        Assert.Equal(MessageInspectorViewModel.MaxPeekCallsPerPage, service.PeekCallCount);
+        Assert.Equal(MessageInspectorViewModel.MaxCallsPerSingleBatch, service.PeekCallCount);
         Assert.Equal(10, vm.Messages.Count);
-        Assert.True(vm.HasNextPage);
+        Assert.True(vm.HasMoreMessages);
 
-        await vm.NextPageAsync();
-        Assert.Equal(2, vm.CurrentPage);
-        Assert.Equal(10, vm.Messages.Count);
-        Assert.Equal(1011, vm.Messages.First().SequenceNumber);
-        Assert.True(vm.HasNextPage);
+        await vm.LoadNextBatchAsync();
+        Assert.Equal(20, vm.Messages.Count);
+        Assert.Equal(1020, vm.Messages.Last().SequenceNumber);
+        Assert.True(vm.HasMoreMessages);
     }
 
     [Fact]
-    public async Task MessageInspectorViewModel_ExactPageBoundary_NextPage_stays_on_current_page_and_disables_HasNextPage()
+    public async Task MessageInspectorViewModel_HardCeiling_Stops_at_MaxLoadedMessages_and_disables_CanLoadMore()
     {
-        var service = new ShortBatchMonitorService(totalMessages: 10, maxPerBrokerCall: 10);
-        var vm = new MessageInspectorViewModel(service) { PageSize = 10 };
-        var metric = new ServiceBusEntityMetric { Name = "exact-queue", Kind = EntityKind.Queue, DeadLetterMessageCount = 10 };
+        var service = new MockPeekMonitorService(totalMessages: 200, maxPerBrokerCall: 50);
+        var vm = new MessageInspectorViewModel(service)
+        {
+            BatchSize = 50,
+            MaxLoadedMessages = 120
+        };
+        var metric = new ServiceBusEntityMetric { Name = "large-queue", Kind = EntityKind.Queue, DeadLetterMessageCount = 200 };
 
         await vm.OpenForEntityAsync(metric);
+        Assert.Equal(50, vm.Messages.Count);
+        Assert.False(vm.IsCapReached);
 
-        Assert.Equal(1, vm.CurrentPage);
-        Assert.Equal(10, vm.Messages.Count);
-        Assert.True(vm.HasNextPage);
+        // Requesting +100 when only 70 capacity remains stops cleanly at 120
+        await vm.LoadHundredAsync();
+        Assert.Equal(120, vm.Messages.Count);
+        Assert.True(vm.IsCapReached);
+        Assert.False(vm.CanLoadMore);
+        Assert.Contains("limit 120 reached", vm.LoadedSummaryDisplay);
+    }
 
-        // Next page peeks 0 messages -> stays on Page 1 with messages preserved, disables Next
-        await vm.NextPageAsync();
-        Assert.Equal(1, vm.CurrentPage);
-        Assert.Equal(10, vm.Messages.Count);
-        Assert.False(vm.HasNextPage);
+    [Fact]
+    public async Task MessageInspectorViewModel_CancelLoad_Preserves_already_loaded_messages_without_error()
+    {
+        MessageInspectorViewModel? vmRef = null;
+        var service = new MockPeekMonitorService(
+            totalMessages: 200,
+            maxPerBrokerCall: 50,
+            beforePeekAsync: (callNumber, ct) =>
+            {
+                // On the 3rd peek call (second chunk of LoadHundredAsync), user cancels
+                if (callNumber == 3)
+                {
+                    vmRef?.CancelLoad();
+                }
+                return Task.CompletedTask;
+            });
+
+        var vm = new MessageInspectorViewModel(service) { BatchSize = 50 };
+        vmRef = vm;
+        var metric = new ServiceBusEntityMetric { Name = "cancel-queue", Kind = EntityKind.Queue, DeadLetterMessageCount = 200 };
+
+        await vm.OpenForEntityAsync(metric);
+        Assert.Equal(50, vm.Messages.Count);
+
+        await vm.LoadHundredAsync();
+
+        // First chunk (+50) of LoadHundredAsync succeeded before cancel on call #3
+        Assert.Equal(100, vm.Messages.Count);
+        Assert.Null(vm.ErrorMessage);
+        Assert.False(vm.IsLoading);
+        Assert.True(vm.CanLoadMore);
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_Refresh_and_Dispose_Disposes_previous_peek_session()
+    {
+        var service = new MockPeekMonitorService(totalMessages: 120, maxPerBrokerCall: 50);
+        var vm = new MessageInspectorViewModel(service) { BatchSize = 50 };
+        var metric = new ServiceBusEntityMetric { Name = "session-queue", Kind = EntityKind.Queue, DeadLetterMessageCount = 120 };
+
+        await vm.OpenForEntityAsync(metric);
+        await vm.LoadNextBatchAsync();
+        Assert.Equal(100, vm.Messages.Count);
+        Assert.Equal(1, service.SessionsCreated);
+        Assert.Equal(0, service.SessionsDisposed);
+
+        await vm.RefreshAsync();
+        Assert.Equal(50, vm.Messages.Count);
+        Assert.Equal(2, service.SessionsCreated);
+        Assert.Equal(1, service.SessionsDisposed);
+
+        await vm.DisposeAsync();
+        Assert.Equal(2, service.SessionsDisposed);
+    }
+
+    [Fact]
+    public void MessageDetailViewModel_NotifyMessagesUpdated_Updates_TotalCount_and_CanGoNext()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var messages = new System.Collections.ObjectModel.ObservableCollection<DeadLetterMessageDetail>
+        {
+            new() { MessageId = "id-1", SequenceNumber = 1, EnqueuedTime = now, DeliveryCount = 1, DeadLetterReason = "R1", BodyRaw = "b1" }
+        };
+
+        var detailVm = new MessageDetailViewModel(messages, initialIndex: 0);
+        Assert.False(detailVm.CanGoNext);
+        Assert.Equal("Message 1 of 1", detailVm.PositionDisplay);
+
+        messages.Add(new DeadLetterMessageDetail { MessageId = "id-2", SequenceNumber = 2, EnqueuedTime = now, DeliveryCount = 1, DeadLetterReason = "R2", BodyRaw = "b2" });
+        detailVm.NotifyMessagesUpdated();
+
+        Assert.True(detailVm.CanGoNext);
+        Assert.Equal(2, detailVm.TotalCount);
+        Assert.Equal("Message 1 of 2", detailVm.PositionDisplay);
     }
 
     [Fact]
@@ -417,14 +559,14 @@ public class MonitorTests
 
         var vm = new MessageInspectorViewModel(service)
         {
-            PageSize = 10
+            BatchSize = 10
         };
 
         var metric = new ServiceBusEntityMetric
         {
             Name = "orders-processing",
             Kind = EntityKind.Queue,
-            DeadLetterMessageCount = 28
+            DeadLetterMessageCount = 150
         };
 
         await vm.OpenForEntityAsync(metric);
@@ -703,7 +845,7 @@ public class MonitorTests
 
         var vm = new MessageInspectorViewModel(service)
         {
-            PageSize = 10
+            BatchSize = 10
         };
 
         var metric = new ServiceBusEntityMetric

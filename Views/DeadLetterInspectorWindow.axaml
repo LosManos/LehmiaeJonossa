@@ -14,10 +14,6 @@
         WindowStartupLocation="CenterOwner"
         Background="{DynamicResource ThemeBackgroundBrush}">
 
-    <Window.KeyBindings>
-        <KeyBinding Gesture="Escape" Command="{Binding CloseCommand}" />
-    </Window.KeyBindings>
-
     <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" Margin="24,24,24,14">
         <!-- Window Header -->
         <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="0,0,0,16">
@@ -127,12 +123,17 @@
                                        VerticalAlignment="Center"/>
                         </StackPanel>
 
-                        <!-- Loading Indicator -->
-                        <ProgressBar Grid.Column="1" 
-                                     IsIndeterminate="True" 
-                                     IsVisible="{Binding IsLoading}" 
-                                     Width="120" Height="4" 
-                                     VerticalAlignment="Center"/>
+                        <!-- Loading Indicator & Progress -->
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center" IsVisible="{Binding IsLoading}">
+                            <TextBlock Text="{Binding LoadingProgressText}"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource ThemeTextSecondaryBrush}"
+                                       VerticalAlignment="Center"/>
+                            <ProgressBar IsIndeterminate="True"
+                                         Width="120" Height="4"
+                                         VerticalAlignment="Center"/>
+                        </StackPanel>
                     </Grid>
                 </Border>
 
@@ -200,7 +201,7 @@
             </Grid>
         </Border>
 
-        <!-- Pagination & Footer Controls -->
+        <!-- Bounded Batch Loading & Footer Controls -->
         <Grid Grid.Row="3" ColumnDefinitions="Auto,*,Auto" Margin="0,16,0,0">
             <!-- Information / Non-destructive badge -->
             <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
@@ -210,45 +211,57 @@
                            VerticalAlignment="Center"/>
             </StackPanel>
 
-            <!-- Page Navigation -->
+            <!-- Accumulating Batch Controls -->
             <StackPanel Grid.Column="1" 
                         Orientation="Horizontal" 
-                        Spacing="12" 
+                        Spacing="10" 
                         HorizontalAlignment="Center" 
                         VerticalAlignment="Center">
-                <Button Command="{Binding PreviousPageCommand}" 
-                        IsEnabled="{Binding HasPreviousPage}"
-                        ToolTip.Tip="Previous Page (Alt+P or ⌘←)"
-                        Padding="14,8" 
-                        CornerRadius="6" 
-                        FontSize="12" 
-                        FontWeight="SemiBold">
-                    <TextBlock>
-                        <Run>◀ </Run><Run TextDecorations="Underline">P</Run><Run>revious Page</Run>
-                    </TextBlock>
-                </Button>
-
                 <Border Background="{DynamicResource ThemeInputBackgroundBrush}" 
                         BorderBrush="{DynamicResource ThemeCardBorderBrush}" 
                         BorderThickness="1" 
                         CornerRadius="6" 
                         Padding="12,6">
-                    <TextBlock Text="{Binding PageInfoDisplay}" 
+                    <TextBlock Text="{Binding LoadedSummaryDisplay}" 
                                FontSize="12" 
                                FontWeight="Bold" 
                                Foreground="{DynamicResource ThemeTextPrimaryBrush}"/>
                 </Border>
 
-                <Button Command="{Binding NextPageCommand}" 
-                        IsEnabled="{Binding HasNextPage}"
-                        ToolTip.Tip="Next Page (Alt+N or ⌘→)"
+                <Button Command="{Binding LoadNextBatchCommand}" 
+                        IsEnabled="{Binding CanLoadMore}"
+                        ToolTip.Tip="Load up to 50 more messages (Alt+L or ⌘→)"
                         Classes="ActionPrimary"
                         Padding="14,8" 
                         CornerRadius="6" 
                         FontSize="12" 
                         FontWeight="SemiBold">
                     <TextBlock>
-                        <Run TextDecorations="Underline">N</Run><Run>ext Page ▶</Run>
+                        <Run TextDecorations="Underline">L</Run><Run>oad +50</Run>
+                    </TextBlock>
+                </Button>
+
+                <Button Command="{Binding LoadHundredCommand}" 
+                        IsEnabled="{Binding CanLoadMore}"
+                        ToolTip.Tip="Load up to 100 more messages in bounded batches (Alt+M or ⇧⌘→)"
+                        Padding="14,8" 
+                        CornerRadius="6" 
+                        FontSize="12" 
+                        FontWeight="SemiBold">
+                    <TextBlock>
+                        <Run>Load </Run><Run TextDecorations="Underline">M</Run><Run>ore (+100)</Run>
+                    </TextBlock>
+                </Button>
+
+                <Button Command="{Binding CancelLoadCommand}" 
+                        IsVisible="{Binding CanCancelLoad}"
+                        ToolTip.Tip="Cancel active load (Esc or Alt+X)"
+                        Padding="12,8" 
+                        CornerRadius="6" 
+                        FontSize="12" 
+                        FontWeight="SemiBold">
+                    <TextBlock>
+                        <Run>Cancel (</Run><Run TextDecorations="Underline">X</Run><Run>)</Run>
                     </TextBlock>
                 </Button>
             </StackPanel>
@@ -279,13 +292,13 @@
                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                     <TextBlock Text="⌨️" FontSize="13" VerticalAlignment="Center"/>
                     <TextBlock Text="Shortcuts:" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource ThemeTextSecondaryBrush}" VerticalAlignment="Center"/>
-                    <TextBlock Text="↑/↓: Select Message  •  ⌘← / ⌘→: Prev / Next Page (Alt+P/N)  •  Enter: Details  •  F5 / ⌘R / Alt+R: Refresh  •  Esc: Close" 
+                    <TextBlock Text="↑/↓: Select  •  ⌘→ / Alt+L: Load +50  •  ⇧⌘→ / Alt+M: Load +100  •  Enter: Details  •  F5 / ⌘R / Alt+R: Refresh  •  Esc: Cancel / Close" 
                                FontSize="11" 
                                Foreground="{DynamicResource ThemeTextMutedBrush}" 
                                VerticalAlignment="Center"/>
                 </StackPanel>
                 <TextBlock Grid.Column="2" 
-                           Text="Esc to Close" 
+                           Text="Esc to Cancel / Close" 
                            FontSize="10" 
                            Foreground="{DynamicResource ThemeTextMutedBrush}" 
                            VerticalAlignment="Center"/>

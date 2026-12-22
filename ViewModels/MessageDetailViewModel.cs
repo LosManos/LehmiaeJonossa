@@ -67,6 +67,25 @@ public partial class MessageDetailViewModel : ViewModelBase
         CurrentMessageChanged?.Invoke(CurrentMessage);
     }
 
+    public void NotifyMessagesUpdated()
+    {
+        if (_messages.Count == 0)
+        {
+            CurrentIndex = 0;
+            CurrentMessage = null;
+        }
+        else if (CurrentIndex >= _messages.Count)
+        {
+            CurrentIndex = _messages.Count - 1;
+            CurrentMessage = _messages[CurrentIndex];
+        }
+
+        OnPropertyChanged(nameof(TotalCount));
+        OnPropertyChanged(nameof(PositionDisplay));
+        OnPropertyChanged(nameof(CanGoPrevious));
+        OnPropertyChanged(nameof(CanGoNext));
+    }
+
     [RelayCommand]
     public void Close()
     {
