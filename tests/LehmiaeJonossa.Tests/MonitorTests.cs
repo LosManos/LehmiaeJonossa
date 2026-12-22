@@ -709,6 +709,180 @@ public class MonitorTests
     }
 
     [Fact]
+    public void DeadLetterMessageDetail_MatchesSearch_Matches_all_supported_fields_case_insensitively()
+    {
+        var detail = new DeadLetterMessageDetail
+        {
+            MessageId = "msg-alpha-99",
+            SequenceNumber = 77421,
+            EnqueuedTime = DateTimeOffset.UtcNow,
+            DeliveryCount = 4,
+            DeadLetterReason = "SchemaValidationFailed",
+            DeadLetterErrorDescription = "Currency field missing",
+            CorrelationId = "corr-xyz-555",
+            Subject = "OrderPlacedEvent",
+            ApplicationProperties = new Dictionary<string, object>
+            {
+                { "TenantRegion", "eu-north-1" }
+            },
+            BodyRaw = "{\"orderId\":\"ORD-424242\"}"
+        };
+
+        Assert.True(detail.MatchesSearch(null));
+        Assert.True(detail.MatchesSearch("   "));
+        Assert.True(detail.MatchesSearch("ALPHA-99"));
+        Assert.True(detail.MatchesSearch("77421"));
+        Assert.True(detail.MatchesSearch("CORR-XYZ"));
+        Assert.True(detail.MatchesSearch("orderplaced"));
+        Assert.True(detail.MatchesSearch("schemavalidation"));
+        Assert.True(detail.MatchesSearch("currency field"));
+        Assert.True(detail.MatchesSearch("TenantRegion"));
+        Assert.True(detail.MatchesSearch("EU-NORTH-1"));
+        Assert.True(detail.MatchesSearch("ord-424242"));
+        Assert.False(detail.MatchesSearch("does-not-exist-anywhere"));
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_SearchQuery_Filters_loaded_messages_and_combines_with_reason_filter()
+    {
+        var service = new AzureServiceBusMonitorService();
+        service.SetDemoMode(true);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "orders-processing", Kind = EntityKind.Queue, DeadLetterMessageCount = 150 };
+
+        await vm.OpenForEntityAsync(metric);
+        Assert.Equal(50, vm.FilteredMessages.Count);
+
+        // Search by payload orderId for record #6 (index 5 -> ORD-98205-F)
+        vm.SearchQuery = "ORD-98205";
+        Assert.True(vm.HasActiveSearchQuery);
+        Assert.True(vm.HasAnyActiveFilter);
+        Assert.Single(vm.FilteredMessages);
+        Assert.Single(vm.ReasonGroups);
+        Assert.Contains("Showing 1 of 50", vm.LoadedSummaryDisplay);
+
+        // Combine with a non-matching reason filter -> 0 results
+        var otherReason = vm.ReasonSummaries
+            .Skip(1)
+            .First(c => c.ReasonKey != vm.FilteredMessages[0].FormattedDeadLetterReason)
+            .ReasonKey;
+        vm.SelectReasonFilter(otherReason);
+        Assert.Empty(vm.FilteredMessages);
+        Assert.Empty(vm.ReasonGroups);
+
+        // Clear search restores reason-filtered results
+        vm.ClearSearch();
+        Assert.False(vm.HasActiveSearchQuery);
+        Assert.NotEmpty(vm.FilteredMessages);
+        Assert.All(vm.FilteredMessages, m => Assert.Equal(otherReason, m.FormattedDeadLetterReason));
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_ScanNextForMatch_Stops_immediately_when_match_found_and_caps_calls_at_50()
+    {
+        var service = new MockPeekMonitorService(totalMessages: 300, maxPerBrokerCall: 50);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "big-dlq", Kind = EntityKind.Queue, DeadLetterMessageCount = 300 };
+
+        await vm.OpenForEntityAsync(metric);
+        Assert.Equal(50, vm.Messages.Count);
+
+        // msg-120 is in the 2nd scan chunk (101..150); scan should stop at 150 rather than scanning all 200
+        vm.SearchQuery = "msg-120";
+        Assert.Empty(vm.FilteredMessages);
+        Assert.True(vm.CanScanForMatch);
+
+        await vm.ScanNextForMatchAsync();
+
+        Assert.Equal(150, vm.Messages.Count);
+        Assert.Single(vm.FilteredMessages);
+        Assert.Equal("msg-120", vm.SelectedMessage?.MessageId);
+        Assert.Contains("Found 1 match", vm.ScanStatusMessage);
+        Assert.All(service.RequestedBatchSizes, size => Assert.InRange(size, 1, AzureServiceBusMonitorService.MaxMessagesPerPeekCall));
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_ScanNextForMatch_Respects_ScanBatchCap_of_200_when_no_match()
+    {
+        var service = new MockPeekMonitorService(totalMessages: 400, maxPerBrokerCall: 50);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "huge-dlq", Kind = EntityKind.Queue, DeadLetterMessageCount = 400 };
+
+        await vm.OpenForEntityAsync(metric);
+        Assert.Equal(50, vm.Messages.Count);
+
+        vm.SearchQuery = "definitely-not-present";
+        await vm.ScanNextForMatchAsync();
+
+        // Loaded 50 initially + scanned strictly capped 200 = 250 (never loops to 400)
+        Assert.Equal(50 + MessageInspectorViewModel.ScanBatchCap, vm.Messages.Count);
+        Assert.Empty(vm.FilteredMessages);
+        Assert.True(vm.CanScanForMatch);
+        Assert.Contains("No match in next 200", vm.ScanStatusMessage);
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_ScanNextForMatch_Respects_MaxLoadedMessages_and_EndOfQueue()
+    {
+        // Case 1: Hits MaxLoadedMessages ceiling during scan
+        var largeService = new MockPeekMonitorService(totalMessages: 300, maxPerBrokerCall: 50);
+        var cappedVm = new MessageInspectorViewModel(largeService) { MaxLoadedMessages = 120 };
+        await cappedVm.OpenForEntityAsync(new ServiceBusEntityMetric { Name = "cap-dlq", Kind = EntityKind.Queue, DeadLetterMessageCount = 300 });
+
+        cappedVm.SearchQuery = "missing-term";
+        await cappedVm.ScanNextForMatchAsync();
+
+        Assert.Equal(120, cappedVm.Messages.Count);
+        Assert.True(cappedVm.IsCapReached);
+        Assert.False(cappedVm.CanScanForMatch);
+        Assert.Contains("limit", cappedVm.ScanStatusMessage);
+
+        // Case 2: Reaches true end of queue during scan
+        var smallService = new MockPeekMonitorService(totalMessages: 90, maxPerBrokerCall: 50);
+        var endVm = new MessageInspectorViewModel(smallService);
+        await endVm.OpenForEntityAsync(new ServiceBusEntityMetric { Name = "small-dlq", Kind = EntityKind.Queue, DeadLetterMessageCount = 90 });
+
+        endVm.SearchQuery = "missing-term";
+        await endVm.ScanNextForMatchAsync();
+
+        Assert.Equal(90, endVm.Messages.Count);
+        Assert.True(endVm.IsEndReached);
+        Assert.False(endVm.CanScanForMatch);
+        Assert.Contains("end of queue", endVm.ScanStatusMessage);
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_ScanNextForMatch_CancelLoad_Preserves_scanned_messages_without_error()
+    {
+        MessageInspectorViewModel? vmRef = null;
+        var service = new MockPeekMonitorService(
+            totalMessages: 300,
+            maxPerBrokerCall: 50,
+            beforePeekAsync: (callNumber, ct) =>
+            {
+                // Call 1 = initial 50, Call 2 = scan 51..100, Call 3 = cancel mid-scan
+                if (callNumber == 3)
+                {
+                    vmRef?.CancelLoad();
+                }
+                return Task.CompletedTask;
+            });
+
+        var vm = new MessageInspectorViewModel(service);
+        vmRef = vm;
+        await vm.OpenForEntityAsync(new ServiceBusEntityMetric { Name = "cancel-scan-dlq", Kind = EntityKind.Queue, DeadLetterMessageCount = 300 });
+
+        vm.SearchQuery = "missing-term";
+        await vm.ScanNextForMatchAsync();
+
+        Assert.Equal(100, vm.Messages.Count);
+        Assert.Null(vm.ErrorMessage);
+        Assert.False(vm.IsLoading);
+        Assert.True(vm.CanScanForMatch);
+        Assert.Contains("Scan cancelled", vm.ScanStatusMessage);
+    }
+
+    [Fact]
     public async Task MessageInspectorViewModel_OpenDetail_SelectsFirstMessageAndRaisesEvent()
     {
         var service = new AzureServiceBusMonitorService();
