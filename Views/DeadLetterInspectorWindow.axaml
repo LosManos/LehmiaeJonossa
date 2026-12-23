@@ -89,7 +89,33 @@
             </StackPanel>
 
             <!-- Window Header Actions -->
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Top">
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Top">
+                <Button Command="{Binding RequestExportJsonCommand}" 
+                        IsEnabled="{Binding CanExport}"
+                        ToolTip.Tip="Export loaded/filtered messages as JSON (Alt+E, zero extra broker calls)"
+                        Padding="10,6" 
+                        CornerRadius="6" 
+                        FontSize="12">
+                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                        <TextBlock Text="📤"/>
+                        <TextBlock>
+                            <Run TextDecorations="Underline">E</Run><Run>xport JSON</Run>
+                        </TextBlock>
+                    </StackPanel>
+                </Button>
+                <Button Command="{Binding RequestExportCsvCommand}" 
+                        IsEnabled="{Binding CanExport}"
+                        ToolTip.Tip="Export loaded/filtered messages as CSV (Alt+V, zero extra broker calls)"
+                        Padding="10,6" 
+                        CornerRadius="6" 
+                        FontSize="12">
+                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                        <TextBlock Text="📄"/>
+                        <TextBlock>
+                            <Run>CS</Run><Run TextDecorations="Underline">V</Run>
+                        </TextBlock>
+                    </StackPanel>
+                </Button>
                 <Button Command="{Binding RefreshCommand}" 
                         ToolTip.Tip="Refresh / Reset (F5, ⌘R, or Alt+R)"
                         Padding="12,6" 
@@ -115,23 +141,41 @@
             </StackPanel>
         </Grid>
 
-        <!-- Error Banner if any -->
-        <Border Grid.Row="1" 
-                IsVisible="{Binding ErrorMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
-                Background="{DynamicResource ThemeAlertRedBackgroundBrush}"
-                BorderBrush="{DynamicResource ThemeAlertRedBorderBrush}"
-                BorderThickness="1"
-                CornerRadius="8"
-                Padding="12"
-                Margin="0,0,0,12">
-            <StackPanel Orientation="Horizontal" Spacing="8">
-                <TextBlock Text="⚠️" FontSize="16"/>
-                <TextBlock Text="{Binding ErrorMessage}" 
-                           Foreground="{DynamicResource ThemeAlertRedBrush}" 
-                           FontWeight="SemiBold" 
-                           VerticalAlignment="Center"/>
-            </StackPanel>
-        </Border>
+        <!-- Error / Export Status Banners -->
+        <StackPanel Grid.Row="1" Spacing="8">
+            <Border IsVisible="{Binding ErrorMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                    Background="{DynamicResource ThemeAlertRedBackgroundBrush}"
+                    BorderBrush="{DynamicResource ThemeAlertRedBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="12"
+                    Margin="0,0,0,12">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <TextBlock Text="⚠️" FontSize="16"/>
+                    <TextBlock Text="{Binding ErrorMessage}" 
+                               Foreground="{DynamicResource ThemeAlertRedBrush}" 
+                               FontWeight="SemiBold" 
+                               VerticalAlignment="Center"/>
+                </StackPanel>
+            </Border>
+
+            <Border IsVisible="{Binding ExportStatusMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                    Background="{DynamicResource ThemeSuccessGreenBackgroundBrush}"
+                    BorderBrush="{DynamicResource ThemeSuccessGreenBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="10,8"
+                    Margin="0,0,0,12">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <TextBlock Text="✅" FontSize="14"/>
+                    <TextBlock Text="{Binding ExportStatusMessage}" 
+                               Foreground="{DynamicResource ThemeSuccessGreenBrush}" 
+                               FontWeight="SemiBold" 
+                               FontSize="12"
+                               VerticalAlignment="Center"/>
+                </StackPanel>
+            </Border>
+        </StackPanel>
 
         <!-- Message List & Triage Card -->
         <Border Grid.Row="2" 
@@ -140,7 +184,7 @@
                 BorderThickness="1" 
                 CornerRadius="8" 
                 Padding="0">
-            <Grid RowDefinitions="Auto,Auto,Auto,*">
+            <Grid RowDefinitions="Auto,Auto,Auto,*,Auto">
                 <!-- Toolbar with View Mode Toggle & Loading Progress -->
                 <Border Grid.Row="0" 
                         Background="{DynamicResource ThemeInputBackgroundBrush}" 
@@ -182,6 +226,22 @@
                                     <TextBlock Text="🗂️" FontSize="12" VerticalAlignment="Center"/>
                                     <TextBlock VerticalAlignment="Center">
                                         <Run TextDecorations="Underline">G</Run><Run>roup by Reason</Run>
+                                    </TextBlock>
+                                </StackPanel>
+                            </Button>
+
+                            <!-- Inline Preview Pane Toggle -->
+                            <Button Command="{Binding TogglePreviewPaneCommand}"
+                                    Classes.ToggleActive="{Binding IsPreviewPaneOpen}"
+                                    ToolTip.Tip="Toggle inline preview pane (Alt+P)"
+                                    Padding="10,5"
+                                    CornerRadius="6"
+                                    FontSize="12"
+                                    FontWeight="SemiBold">
+                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <TextBlock Text="👁️" FontSize="12" VerticalAlignment="Center"/>
+                                    <TextBlock VerticalAlignment="Center">
+                                        <Run TextDecorations="Underline">P</Run><Run>review</Run>
                                     </TextBlock>
                                 </StackPanel>
                             </Button>
@@ -592,6 +652,146 @@
                         </DataTemplate>
                     </ListBox.ItemTemplate>
                 </ListBox>
+
+                <!-- Toggleable Inline Preview Pane (Bottom Split) -->
+                <Border Grid.Row="4"
+                        IsVisible="{Binding IsPreviewPaneOpen}"
+                        Height="240"
+                        Background="{DynamicResource ThemeHeaderBackgroundBrush}"
+                        BorderBrush="{DynamicResource ThemeCardBorderBrush}"
+                        BorderThickness="0,1,0,0"
+                        CornerRadius="0,0,8,8"
+                        Padding="14,10">
+                    <Grid>
+                        <!-- Empty selection fallback -->
+                        <TextBlock IsVisible="{Binding !HasPreviewMessage}"
+                                   Text="Select a message to preview its error description, metadata, and formatted body."
+                                   FontSize="12"
+                                   Foreground="{DynamicResource ThemeTextMutedBrush}"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center"/>
+
+                        <!-- Two-column message preview -->
+                        <Grid IsVisible="{Binding HasPreviewMessage}" ColumnDefinitions="390,*">
+                            <!-- Left Column: Diagnostic Reason, Metadata & Properties -->
+                            <ScrollViewer Grid.Column="0"
+                                          VerticalScrollBarVisibility="Auto"
+                                          Padding="0,0,12,0">
+                                <StackPanel Spacing="8">
+                                    <!-- Diagnostic Error Card -->
+                                    <Border Background="{DynamicResource ThemeAlertRedBackgroundBrush}"
+                                            BorderBrush="{DynamicResource ThemeAlertRedBorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            Padding="10,8">
+                                        <StackPanel Spacing="4">
+                                            <TextBlock Text="{Binding PreviewMessage.FormattedDeadLetterReason}"
+                                                       FontSize="12"
+                                                       FontWeight="Bold"
+                                                       Foreground="{DynamicResource ThemeAlertRedBrush}"/>
+                                            <TextBlock Text="{Binding PreviewMessage.DeadLetterErrorDescription}"
+                                                       FontSize="11"
+                                                       Foreground="{DynamicResource ThemeTextPrimaryBrush}"
+                                                       TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Compact Metadata Grid -->
+                                    <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto">
+                                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Message ID:" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource ThemeTextSecondaryBrush}" Margin="0,2,10,2"/>
+                                        <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding PreviewMessage.MessageId}" FontSize="11" TextWrapping="Wrap" Margin="0,2"/>
+
+                                        <TextBlock Grid.Row="1" Grid.Column="0" Text="Seq # / Tries:" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource ThemeTextSecondaryBrush}" Margin="0,2,10,2"/>
+                                        <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="6" Margin="0,2">
+                                            <TextBlock Text="{Binding PreviewMessage.SequenceNumber, StringFormat='#{0}'}" FontSize="11" FontWeight="SemiBold"/>
+                                            <TextBlock Text="•" FontSize="11" Foreground="{DynamicResource ThemeTextMutedBrush}"/>
+                                            <TextBlock Text="{Binding PreviewMessage.DeliveryCount, StringFormat='Tries: {0}'}" FontSize="11"/>
+                                            <TextBlock Text="•" FontSize="11" Foreground="{DynamicResource ThemeTextMutedBrush}"/>
+                                            <TextBlock Text="{Binding PreviewMessage.FormattedEnqueuedTime}" FontSize="11" Foreground="{DynamicResource ThemeTextMutedBrush}"/>
+                                        </StackPanel>
+
+                                        <TextBlock Grid.Row="2" Grid.Column="0" Text="Subject:" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource ThemeTextSecondaryBrush}" Margin="0,2,10,2"/>
+                                        <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding PreviewMessage.FormattedSubject}" FontSize="11" Margin="0,2"/>
+
+                                        <TextBlock Grid.Row="3" Grid.Column="0" Text="Correlation ID:" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource ThemeTextSecondaryBrush}" Margin="0,2,10,2"/>
+                                        <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding PreviewMessage.CorrelationId, TargetNullValue='(none)'}" FontSize="11" TextWrapping="Wrap" Margin="0,2"/>
+
+                                        <TextBlock Grid.Row="4" Grid.Column="0" Text="Content Type:" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource ThemeTextSecondaryBrush}" Margin="0,2,10,2"/>
+                                        <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding PreviewMessage.ContentType, TargetNullValue='(none)'}" FontSize="11" Margin="0,2"/>
+                                    </Grid>
+
+                                    <!-- Application Properties (if any) -->
+                                    <StackPanel Spacing="3" IsVisible="{Binding PreviewMessage.ApplicationPropertiesList.Count}">
+                                        <TextBlock Text="Application Properties" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource ThemeTextSecondaryBrush}"/>
+                                        <ItemsControl ItemsSource="{Binding PreviewMessage.ApplicationPropertiesList}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Grid ColumnDefinitions="130,*" Margin="0,1">
+                                                        <TextBlock Grid.Column="0" Text="{Binding Key}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource ThemeAccentBrush}" TextTrimming="CharacterEllipsis"/>
+                                                        <TextBlock Grid.Column="1" Text="{Binding Value}" FontSize="11" TextWrapping="Wrap"/>
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+                                </StackPanel>
+                            </ScrollViewer>
+
+                            <!-- Right Column: Formatted Payload Body -->
+                            <Grid Grid.Column="1" RowDefinitions="Auto,*" Margin="12,0,0,0">
+                                <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="0,0,0,6">
+                                    <TextBlock Grid.Column="0"
+                                               Text="📦 Message Body (Formatted JSON / Raw)"
+                                               FontSize="12"
+                                               FontWeight="Bold"
+                                               VerticalAlignment="Center"/>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                                        <Button Command="{Binding CopyBodyCommand}"
+                                                ToolTip.Tip="Copy formatted body to clipboard (Alt+B)"
+                                                Padding="10,4"
+                                                CornerRadius="5"
+                                                FontSize="11"
+                                                FontWeight="SemiBold">
+                                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                                <TextBlock Text="📋" FontSize="11"/>
+                                                <TextBlock>
+                                                    <Run>Copy </Run><Run TextDecorations="Underline">B</Run><Run>ody</Run>
+                                                </TextBlock>
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Command="{Binding OpenDetailCommand}"
+                                                ToolTip.Tip="Open full detail window (Enter or Alt+D)"
+                                                Classes="ActionPrimary"
+                                                Padding="10,4"
+                                                CornerRadius="5"
+                                                FontSize="11"
+                                                FontWeight="SemiBold">
+                                            <TextBlock>
+                                                <Run>Full </Run><Run TextDecorations="Underline">D</Run><Run>etails ↗</Run>
+                                            </TextBlock>
+                                        </Button>
+                                    </StackPanel>
+                                </Grid>
+
+                                <Border Grid.Row="1"
+                                        Background="{DynamicResource ThemeInputBackgroundBrush}"
+                                        BorderBrush="{DynamicResource ThemeInputBorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="6"
+                                        Padding="8">
+                                    <TextBox Text="{Binding PreviewMessage.FormattedBody}"
+                                             IsReadOnly="True"
+                                             FontFamily="Monospace"
+                                             FontSize="11"
+                                             AcceptsReturn="True"
+                                             TextWrapping="Wrap"
+                                             Background="Transparent"
+                                             BorderThickness="0"/>
+                                </Border>
+                            </Grid>
+                        </Grid>
+                    </Grid>
+                </Border>
             </Grid>
         </Border>
 
@@ -686,7 +886,7 @@
                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                     <TextBlock Text="⌨️" FontSize="13" VerticalAlignment="Center"/>
                     <TextBlock Text="Shortcuts:" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource ThemeTextSecondaryBrush}" VerticalAlignment="Center"/>
-                    <TextBlock Text="⌘F/Alt+F: Filter  •  Alt+S: Scan +200  •  ⌘J/Alt+J: Jump Seq #  •  Alt+0..9: Reason  •  Alt+G: Group  •  ⌘→/Alt+L: +50  •  ⇧⌘→/Alt+M: +100" 
+                    <TextBlock Text="⌘F/Alt+F: Filter  •  Alt+S: Scan +200  •  ⌘J/Alt+J: Jump Seq #  •  Alt+G: Group  •  Alt+P: Preview  •  Alt+E/V: Export  •  ⌘→/Alt+L: +50" 
                                FontSize="11" 
                                Foreground="{DynamicResource ThemeTextMutedBrush}" 
                                VerticalAlignment="Center"/>
