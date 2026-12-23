@@ -1101,6 +1101,150 @@ public class MonitorTests
     }
 
     [Fact]
+    public void DeadLetterExportService_FormatAsJson_Includes_metadata_and_parses_json_bodies_cleanly()
+    {
+        var messages = new List<DeadLetterMessageDetail>
+        {
+            new()
+            {
+                MessageId = "msg-json",
+                SequenceNumber = 101,
+                EnqueuedTime = new DateTimeOffset(2026, 12, 22, 10, 0, 0, TimeSpan.Zero),
+                DeliveryCount = 3,
+                DeadLetterReason = "InvalidOrderData",
+                DeadLetterErrorDescription = "Missing currency",
+                Subject = "OrderCreated",
+                CorrelationId = "corr-1",
+                ContentType = "application/json",
+                ApplicationProperties = new Dictionary<string, object> { { "Tenant", "eu" } },
+                BodyRaw = "{\"orderId\":\"ORD-1\",\"total\":42}"
+            },
+            new()
+            {
+                MessageId = "msg-text",
+                SequenceNumber = 102,
+                EnqueuedTime = new DateTimeOffset(2026, 12, 22, 10, 5, 0, TimeSpan.Zero),
+                DeliveryCount = 1,
+                DeadLetterReason = "BadEncoding",
+                BodyRaw = "plain text payload"
+            }
+        };
+
+        var json = DeadLetterExportService.FormatAsJson(messages, "orders-processing");
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+
+        Assert.Equal("orders-processing", doc.RootElement.GetProperty("entity").GetString());
+        Assert.Equal(2, doc.RootElement.GetProperty("count").GetInt32());
+
+        var exportedMessages = doc.RootElement.GetProperty("messages");
+        Assert.Equal(2, exportedMessages.GetArrayLength());
+
+        // Valid JSON body is embedded as a JSON object (not a double-escaped string)
+        var firstBody = exportedMessages[0].GetProperty("body");
+        Assert.Equal(System.Text.Json.JsonValueKind.Object, firstBody.ValueKind);
+        Assert.Equal("ORD-1", firstBody.GetProperty("orderId").GetString());
+        Assert.Equal("eu", exportedMessages[0].GetProperty("applicationProperties").GetProperty("Tenant").GetString());
+
+        // Non-JSON body is preserved as a string
+        var secondBody = exportedMessages[1].GetProperty("body");
+        Assert.Equal(System.Text.Json.JsonValueKind.String, secondBody.ValueKind);
+        Assert.Equal("plain text payload", secondBody.GetString());
+    }
+
+    [Fact]
+    public void DeadLetterExportService_FormatAsCsv_Escapes_commas_quotes_and_newlines_per_RFC4180()
+    {
+        var messages = new List<DeadLetterMessageDetail>
+        {
+            new()
+            {
+                MessageId = "msg-csv-1",
+                SequenceNumber = 55,
+                EnqueuedTime = new DateTimeOffset(2026, 12, 22, 10, 0, 0, TimeSpan.Zero),
+                DeliveryCount = 2,
+                DeadLetterReason = "SchemaFailed",
+                DeadLetterErrorDescription = "Error: \"bad\", value\nline2",
+                BodyRaw = "{\"a\":\"hello, world\"}"
+            }
+        };
+
+        var csv = DeadLetterExportService.FormatAsCsv(messages);
+        Assert.StartsWith("SequenceNumber,EnqueuedTimeUtc,MessageId,", csv);
+        Assert.Contains("\"Error: \"\"bad\"\", value\nline2\"", csv);
+        Assert.Contains("\"{\"\"a\"\":\"\"hello, world\"\"}\"", csv);
+    }
+
+    [Fact]
+    public void DeadLetterExportService_BuildDefaultFileName_Sanitizes_topic_subscription_slashes()
+    {
+        var stamp = new DateTimeOffset(2026, 12, 22, 13, 0, 0, TimeSpan.Zero);
+        var fileName = DeadLetterExportService.BuildDefaultFileName("payment-events / audit-sub", ".CSV", stamp);
+
+        Assert.Equal("dlq-payment-events-audit-sub-20261222-130000.csv", fileName);
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_Export_Uses_filtered_messages_and_makes_zero_extra_broker_calls()
+    {
+        var service = new MockPeekMonitorService(totalMessages: 80, maxPerBrokerCall: 50);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "orders-dlq", Kind = EntityKind.Queue, DeadLetterMessageCount = 80 };
+
+        await vm.OpenForEntityAsync(metric);
+        int callsAfterOpen = service.PeekCallCount;
+
+        Assert.True(vm.CanExport);
+        Assert.Equal(50, vm.ExportTargetCount);
+
+        string? requestedFormat = null;
+        vm.ExportRequested += f => requestedFormat = f;
+        vm.RequestExportJson();
+        Assert.Equal("json", requestedFormat);
+        vm.RequestExportCsv();
+        Assert.Equal("csv", requestedFormat);
+
+        // Apply search filter -> export only exports matching messages, with zero additional broker calls
+        vm.SearchQuery = "msg-12";
+        Assert.Equal(1, vm.ExportTargetCount);
+
+        var exportedJson = vm.BuildExportContent("json");
+        using var doc = System.Text.Json.JsonDocument.Parse(exportedJson);
+        Assert.Equal(1, doc.RootElement.GetProperty("count").GetInt32());
+        Assert.Equal("msg-12", doc.RootElement.GetProperty("messages")[0].GetProperty("messageId").GetString());
+        Assert.Equal(callsAfterOpen, service.PeekCallCount);
+
+        vm.ReportExportSuccess("dlq-orders.json", 1);
+        Assert.Contains("1 filtered message", vm.ExportStatusMessage);
+    }
+
+    [Fact]
+    public async Task MessageInspectorViewModel_PreviewPane_Toggles_and_tracks_selected_message_or_group_sample()
+    {
+        var service = new AzureServiceBusMonitorService();
+        service.SetDemoMode(true);
+        var vm = new MessageInspectorViewModel(service);
+        var metric = new ServiceBusEntityMetric { Name = "orders-processing", Kind = EntityKind.Queue, DeadLetterMessageCount = 150 };
+
+        await vm.OpenForEntityAsync(metric);
+
+        Assert.False(vm.IsPreviewPaneOpen);
+        vm.TogglePreviewPane();
+        Assert.True(vm.IsPreviewPaneOpen);
+
+        // Flat view tracks SelectedMessage
+        var thirdMsg = vm.FilteredMessages[2];
+        vm.SelectedMessage = thirdMsg;
+        Assert.True(vm.HasPreviewMessage);
+        Assert.Equal(thirdMsg, vm.PreviewMessage);
+
+        // Grouped view tracks SelectedReasonGroup.SampleMessage
+        vm.ToggleGroupByReason();
+        var secondGroup = vm.ReasonGroups[1];
+        vm.SelectedReasonGroup = secondGroup;
+        Assert.Equal(secondGroup.SampleMessage, vm.PreviewMessage);
+    }
+
+    [Fact]
     public async Task MessageInspectorViewModel_OpenDetail_SelectsFirstMessageAndRaisesEvent()
     {
         var service = new AzureServiceBusMonitorService();

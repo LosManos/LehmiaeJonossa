@@ -1,10 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.IO;
 using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
 using LehmiaeJonossa.Models;
 using LehmiaeJonossa.ViewModels;
 
@@ -30,6 +34,7 @@ public partial class DeadLetterInspectorWindow : Window
         {
             vm.CloseRequested += OnCloseRequested;
             vm.OpenMessageDetailRequested += OnOpenMessageDetailRequested;
+            vm.ExportRequested += OnExportRequested;
             vm.PropertyChanged += OnViewModelPropertyChanged;
             vm.FilteredMessages.CollectionChanged += OnFilteredMessagesCollectionChanged;
 
@@ -49,6 +54,7 @@ public partial class DeadLetterInspectorWindow : Window
         {
             vm.CloseRequested -= OnCloseRequested;
             vm.OpenMessageDetailRequested -= OnOpenMessageDetailRequested;
+            vm.ExportRequested -= OnExportRequested;
             vm.PropertyChanged -= OnViewModelPropertyChanged;
             vm.FilteredMessages.CollectionChanged -= OnFilteredMessagesCollectionChanged;
             vm.CancelLoad();
@@ -231,6 +237,40 @@ public partial class DeadLetterInspectorWindow : Window
             vm.ToggleGroupByReason();
             e.Handled = true;
             return;
+        }
+
+        // 6b. Toggle Inline Preview Pane: Alt+P
+        if (isAlt && e.Key == Key.P)
+        {
+            vm.TogglePreviewPane();
+            e.Handled = true;
+            return;
+        }
+
+        // 6c. Export JSON (Alt+E) / Export CSV (Alt+V)
+        if (isAlt && e.Key == Key.E && vm.CanExport)
+        {
+            vm.RequestExportJson();
+            e.Handled = true;
+            return;
+        }
+
+        if (isAlt && e.Key == Key.V && vm.CanExport)
+        {
+            vm.RequestExportCsv();
+            e.Handled = true;
+            return;
+        }
+
+        // 6d. Copy Preview Body: Alt+B
+        if (isAlt && e.Key == Key.B && vm.HasPreviewMessage)
+        {
+            if (vm.CopyBodyCommand.CanExecute(null))
+            {
+                vm.CopyBodyCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
         }
 
         // 7. Quick Reason Filter Chips: Alt+0 (All) and Alt+1..9
@@ -422,6 +462,53 @@ public partial class DeadLetterInspectorWindow : Window
     private void OnOpenMessageDetailRequested(DeadLetterMessageDetail message, IReadOnlyList<DeadLetterMessageDetail> messages, int index)
     {
         OpenDetailWindow(messages, index);
+    }
+
+    private void OnExportRequested(string format)
+    {
+        _ = ExportLoadedMessagesAsync(format);
+    }
+
+    private async Task ExportLoadedMessagesAsync(string format)
+    {
+        if (DataContext is not MessageInspectorViewModel vm || !vm.CanExport) return;
+
+        bool isCsv = string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase);
+        var extension = isCsv ? "csv" : "json";
+        var suggestedName = vm.GetSuggestedExportFileName(extension);
+
+        try
+        {
+            var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            {
+                Title = isCsv ? "Export Dead Letters as CSV" : "Export Dead Letters as JSON",
+                SuggestedFileName = suggestedName,
+                DefaultExtension = extension,
+                FileTypeChoices = new[]
+                {
+                    isCsv
+                        ? new FilePickerFileType("CSV Files") { Patterns = new[] { "*.csv" } }
+                        : new FilePickerFileType("JSON Files") { Patterns = new[] { "*.json" } }
+                }
+            });
+
+            if (file == null) return;
+
+            var exportCount = vm.ExportTargetCount;
+            var content = vm.BuildExportContent(extension);
+
+            await using var stream = await file.OpenWriteAsync();
+            stream.SetLength(0);
+            await using var writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            await writer.WriteAsync(content);
+            await writer.FlushAsync();
+
+            vm.ReportExportSuccess(file.Name, exportCount);
+        }
+        catch (Exception ex)
+        {
+            vm.ErrorMessage = $"Failed to export messages: {ex.Message}";
+        }
     }
 
     private void OnReasonChipClick(object? sender, RoutedEventArgs e)

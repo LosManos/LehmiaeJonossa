@@ -51,6 +51,7 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
     [NotifyPropertyChangedFor(nameof(CanLoadMore))]
     [NotifyPropertyChangedFor(nameof(CanScanForMatch))]
     [NotifyPropertyChangedFor(nameof(CanJumpToSequence))]
+    [NotifyPropertyChangedFor(nameof(CanExport))]
     [NotifyPropertyChangedFor(nameof(CanCancelLoad))]
     [NotifyPropertyChangedFor(nameof(LoadedSummaryDisplay))]
     private bool _isLoading = false;
@@ -62,6 +63,8 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
     private string? _errorMessage;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PreviewMessage))]
+    [NotifyPropertyChangedFor(nameof(HasPreviewMessage))]
     private DeadLetterMessageDetail? _selectedMessage;
 
     [ObservableProperty]
@@ -133,12 +136,32 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsFlatView))]
+    [NotifyPropertyChangedFor(nameof(PreviewMessage))]
+    [NotifyPropertyChangedFor(nameof(HasPreviewMessage))]
     private bool _isGroupedByReason = false;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PreviewMessage))]
+    [NotifyPropertyChangedFor(nameof(HasPreviewMessage))]
     private DeadLetterReasonGroup? _selectedReasonGroup;
 
+    [ObservableProperty]
+    private bool _isPreviewPaneOpen = false;
+
+    [ObservableProperty]
+    private string? _exportStatusMessage;
+
     public bool IsFlatView => !IsGroupedByReason;
+
+    public DeadLetterMessageDetail? PreviewMessage => IsGroupedByReason
+        ? (SelectedReasonGroup?.SampleMessage ?? SelectedMessage)
+        : SelectedMessage;
+
+    public bool HasPreviewMessage => PreviewMessage != null;
+
+    public int ExportTargetCount => HasAnyActiveFilter ? FilteredMessages.Count : Messages.Count;
+
+    public bool CanExport => !IsLoading && ExportTargetCount > 0;
 
     public bool HasActiveReasonFilter => !string.IsNullOrEmpty(SelectedReasonFilter);
 
@@ -214,6 +237,7 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
 
     public event Action? CloseRequested;
     public event Action<DeadLetterMessageDetail, IReadOnlyList<DeadLetterMessageDetail>, int>? OpenMessageDetailRequested;
+    public event Action<string>? ExportRequested;
 
     public MessageInspectorViewModel(IServiceBusMonitorService monitorService)
     {
@@ -533,6 +557,7 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
         }
         SelectedReasonGroup = null;
         ScanStatusMessage = null;
+        ExportStatusMessage = null;
         ErrorMessage = null;
         IsEndReached = false;
         IsCapReached = false;
@@ -688,9 +713,58 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
         OnPropertyChanged(nameof(CanLoadMore));
         OnPropertyChanged(nameof(CanScanForMatch));
         OnPropertyChanged(nameof(CanJumpToSequence));
+        OnPropertyChanged(nameof(CanExport));
+        OnPropertyChanged(nameof(ExportTargetCount));
         OnPropertyChanged(nameof(CanCancelLoad));
         OnPropertyChanged(nameof(HasReasonSummaries));
         OnPropertyChanged(nameof(HasAnyActiveFilter));
+        OnPropertyChanged(nameof(PreviewMessage));
+        OnPropertyChanged(nameof(HasPreviewMessage));
+    }
+
+    [RelayCommand]
+    public void TogglePreviewPane()
+    {
+        IsPreviewPaneOpen = !IsPreviewPaneOpen;
+    }
+
+    [RelayCommand]
+    public void RequestExportJson()
+    {
+        if (!CanExport) return;
+        ExportRequested?.Invoke("json");
+    }
+
+    [RelayCommand]
+    public void RequestExportCsv()
+    {
+        if (!CanExport) return;
+        ExportRequested?.Invoke("csv");
+    }
+
+    public IReadOnlyList<DeadLetterMessageDetail> GetExportTargetMessages()
+    {
+        return HasAnyActiveFilter ? FilteredMessages.ToList() : Messages.ToList();
+    }
+
+    public string BuildExportContent(string format)
+    {
+        var targets = GetExportTargetMessages();
+        return string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase)
+            ? DeadLetterExportService.FormatAsCsv(targets)
+            : DeadLetterExportService.FormatAsJson(targets, EntityDisplayName);
+    }
+
+    public string GetSuggestedExportFileName(string format)
+    {
+        return DeadLetterExportService.BuildDefaultFileName(EntityDisplayName, format);
+    }
+
+    public void ReportExportSuccess(string fileName, int exportedCount)
+    {
+        ErrorMessage = null;
+        string scope = HasAnyActiveFilter ? "filtered " : string.Empty;
+        ExportStatusMessage = $"Exported {exportedCount:N0} {scope}message{(exportedCount == 1 ? "" : "s")} to {fileName}";
     }
 
     private bool MatchesCurrentFilters(DeadLetterMessageDetail msg)
@@ -938,14 +1012,15 @@ public partial class MessageInspectorViewModel : ViewModelBase, IAsyncDisposable
     [RelayCommand]
     public async Task CopyBodyAsync()
     {
-        if (SelectedMessage == null || string.IsNullOrEmpty(SelectedMessage.FormattedBody)) return;
+        var target = PreviewMessage;
+        if (target == null || string.IsNullOrEmpty(target.FormattedBody)) return;
 
         try
         {
             var clipboard = App.GetClipboard();
             if (clipboard != null)
             {
-                await clipboard.SetTextAsync(SelectedMessage.FormattedBody);
+                await clipboard.SetTextAsync(target.FormattedBody);
                 CopyStatusText = "Copied!";
                 await Task.Delay(1500);
                 CopyStatusText = "Copy Body";
