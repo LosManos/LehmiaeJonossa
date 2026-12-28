@@ -6,6 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
@@ -19,12 +20,14 @@ public partial class DeadLetterInspectorWindow : Window
     private MessageDetailWindow? _activeDetailWindow;
     private bool _isUserSelection = false;
     private bool _suppressSelectionEvent = false;
+    private FlyoutBase? ExportFlyout => ExportMenuButton.Flyout;
 
     public DeadLetterInspectorWindow()
     {
         InitializeComponent();
         AddHandler(InputElement.KeyDownEvent, OnInspectorKeyDown, RoutingStrategies.Tunnel);
         MessagesGrid.AddHandler(InputElement.KeyDownEvent, OnMessagesGridKeyDown, RoutingStrategies.Tunnel);
+        ExportMenuPanel.AddHandler(InputElement.KeyDownEvent, OnExportMenuKeyDown, RoutingStrategies.Tunnel);
         Loaded += OnWindowLoaded;
     }
 
@@ -150,10 +153,14 @@ public partial class DeadLetterInspectorWindow : Window
             }
         }
 
-        // 2. Escape: Cancel active load if loading; if search/jump box focused, clear or exit box; otherwise Close
+        // 2. Escape: Close export menu if open; cancel active load if loading; if search/jump box focused, clear or exit box; otherwise Close
         if (e.Key == Key.Escape)
         {
-            if (vm.IsLoading)
+            if (ExportFlyout?.IsOpen == true)
+            {
+                ExportFlyout.Hide();
+            }
+            else if (vm.IsLoading)
             {
                 vm.CancelLoad();
             }
@@ -247,17 +254,20 @@ public partial class DeadLetterInspectorWindow : Window
             return;
         }
 
-        // 6c. Export JSON (Alt+E) / Export CSV (Alt+V)
+        // 6c. Open / Toggle Export Menu: Alt+E
         if (isAlt && e.Key == Key.E && vm.CanExport)
         {
-            vm.RequestExportJson();
-            e.Handled = true;
-            return;
-        }
-
-        if (isAlt && e.Key == Key.V && vm.CanExport)
-        {
-            vm.RequestExportCsv();
+            if (ExportFlyout != null)
+            {
+                if (ExportFlyout.IsOpen)
+                {
+                    ExportFlyout.Hide();
+                }
+                else
+                {
+                    ExportFlyout.ShowAt(ExportMenuButton);
+                }
+            }
             e.Handled = true;
             return;
         }
@@ -370,6 +380,19 @@ public partial class DeadLetterInspectorWindow : Window
             return;
         }
 
+        if (ExportMenuButton.IsFocused && !isAlt && !isCmdOrCtrl)
+        {
+            if (e.Key is Key.Enter or Key.Space or Key.Down)
+            {
+                if (vm.CanExport)
+                {
+                    ExportFlyout?.ShowAt(ExportMenuButton);
+                }
+                e.Handled = true;
+                return;
+            }
+        }
+
         // 7. Grouped view navigation & expand/collapse
         if (vm.IsGroupedByReason)
         {
@@ -464,8 +487,92 @@ public partial class DeadLetterInspectorWindow : Window
         OpenDetailWindow(messages, index);
     }
 
+    private void OnExportFlyoutOpened(object? sender, EventArgs e)
+    {
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            ExportJsonMenuItem.Focus();
+        });
+    }
+
+    private void OnExportFlyoutClosed(object? sender, EventArgs e)
+    {
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            if (ExportMenuButton.IsVisible && ExportMenuButton.IsEnabled)
+            {
+                ExportMenuButton.Focus();
+            }
+            else
+            {
+                FocusActiveList();
+            }
+        });
+    }
+
+    private void OnExportMenuKeyDown(object? sender, KeyEventArgs e)
+    {
+        var vm = DataContext as MessageInspectorViewModel;
+        if (vm == null) return;
+
+        bool isAlt = e.KeyModifiers.HasFlag(KeyModifiers.Alt);
+
+        if (e.Key == Key.Escape || (isAlt && e.Key == Key.E))
+        {
+            ExportFlyout?.Hide();
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key is Key.Down or Key.Up)
+        {
+            var nextItem = ExportJsonMenuItem.IsFocused ? ExportCsvMenuItem : ExportJsonMenuItem;
+            nextItem.Focus();
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Key.Enter || e.Key == Key.Space)
+        {
+            if (ExportCsvMenuItem.IsFocused)
+            {
+                ExportFlyout?.Hide();
+                vm.RequestExportCsv();
+                e.Handled = true;
+                return;
+            }
+            if (ExportJsonMenuItem.IsFocused)
+            {
+                ExportFlyout?.Hide();
+                vm.RequestExportJson();
+                e.Handled = true;
+                return;
+            }
+        }
+
+        if (e.Key == Key.J && vm.CanExport)
+        {
+            ExportFlyout?.Hide();
+            vm.RequestExportJson();
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Key.C && vm.CanExport)
+        {
+            ExportFlyout?.Hide();
+            vm.RequestExportCsv();
+            e.Handled = true;
+            return;
+        }
+    }
+
     private void OnExportRequested(string format)
     {
+        if (ExportFlyout?.IsOpen == true)
+        {
+            ExportFlyout.Hide();
+        }
         _ = ExportLoadedMessagesAsync(format);
     }
 
